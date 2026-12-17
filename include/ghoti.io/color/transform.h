@@ -137,6 +137,14 @@ typedef struct GCOL_Transform GCOL_Transform;
 #define GCOL_TRANSFORM_NEGATIVE_UNMIRRORED 8u
 
 /**
+ * Interpolate a profile's CLUT over tetrahedra, as littleCMS does, instead of
+ * multilinearly over the whole cell.  ICC.1 specifies neither.  As in
+ * littleCMS, a table whose input is PCSLAB stays multilinear.  It has no
+ * effect on a transform without a CLUT.
+ */
+#define GCOL_TRANSFORM_TETRAHEDRAL 16u
+
+/**
  * @brief Build a transform from @p src into @p dst.
  *
  * Sampled tables are copied, so the descriptions and any profile they came

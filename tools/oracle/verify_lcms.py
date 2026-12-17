@@ -53,6 +53,26 @@ CASES = [
     ("rgb_mab.icc", (1.0, 1.0, 1.0)),
     ("rgb_mab_para.icc", (1.0, 0.0, 0.0)),
     ("rgb_mab_para.icc", (0.5, 0.0, 0.0)),
+    # Every element of mAB, with unequal grid points.
+    ("rgb_full.icc", (0.0, 0.0, 0.0)),
+    ("rgb_full.icc", (1.0, 0.0, 0.0)),
+    ("rgb_full.icc", (0.3, 0.8, 0.6)),
+    ("rgb_full.icc", (0.9, 0.45, 0.2)),
+    # mft2 with a Lab PCS, in its own 16-bit encoding.
+    ("rgb_lab_mft2.icc", (0.0, 0.0, 0.0)),
+    ("rgb_lab_mft2.icc", (1.0, 0.0, 0.0)),
+    ("rgb_lab_mft2.icc", (1.0, 1.0, 1.0)),
+]
+
+# PCS -> device (BToA), the input being XYZ.
+BACKWARD = [
+    ("rgb_full.icc", (0.2, 0.2, 0.2)),
+    ("rgb_full.icc", (0.5, 0.4, 0.1)),
+    ("rgb_full.icc", (0.9, 1.0, 0.8)),
+    ("rgb_lab_mft2.icc", (0.2, 0.2, 0.2)),
+    ("rgb_lab_mft2.icc", (0.5, 0.5, 0.4)),
+    ("cmyk_mft2.icc", (0.3, 0.3, 0.2)),
+    ("cmyk_mft2.icc", (0.6, 0.62, 0.5)),
 ]
 
 
@@ -64,7 +84,9 @@ def parse_xyz(line: str) -> tuple[float, float, float]:
 
 
 def our_xyz(lookup: str, profile: str, device: tuple[float, ...]):
-    cmd = [lookup, os.path.join(ICC, profile)] + [str(v) for v in device]
+    # littleCMS interpolates a CLUT over tetrahedra; ask for the same.
+    cmd = ([lookup, "-t", os.path.join(ICC, profile)]
+           + [str(v) for v in device])
     finished = subprocess.run(cmd, capture_output=True, text=True)
     if finished.returncode != 0:
         raise RuntimeError(
@@ -120,12 +142,34 @@ def main(argv) -> int:
         if delta > TOL:
             failures += 1
 
+    for profile, pcs in BACKWARD:
+        path = os.path.join(ICC, profile)
+        values = ["%.10f" % v for v in pcs]
+        ours = subprocess.run([lookup, "-b", path] + values,
+                              capture_output=True, text=True)
+        theirs = subprocess.run(
+            oracle_env.command("lcms2", ["lcms_icc_lookup", "-b", path]
+                               + values),
+            capture_output=True, text=True)
+        if ours.returncode != 0 or theirs.returncode != 0:
+            raise RuntimeError("-b %s %s:\n%s%s" % (
+                profile, pcs, ours.stderr, theirs.stderr))
+        a = [float(v) for v in ours.stdout.split()]
+        b = [float(v) for v in theirs.stdout.split()]
+        delta = max(abs(x - y) for x, y in zip(a, b))
+        worst = max(worst, delta)
+        ok = len(a) == len(b) and delta <= TOL
+        print("%s -b %s  ours=%s  lcms=%s  Δ=%.2e  %s" % (
+            profile, pcs, a, b, delta, "ok" if ok else "FAIL"))
+        failures += 0 if ok else 1
+
     if failures:
         sys.stderr.write(
             "verify_lcms: %d case(s) exceeded %.1e (worst Δ=%.2e)\n"
             % (failures, TOL, worst))
         return 1
-    print("verify_lcms: %d cases, worst Δ=%.2e" % (len(CASES), worst))
+    print("verify_lcms: %d cases, worst Δ=%.2e"
+          % (len(CASES) + len(BACKWARD), worst))
     return 0
 
 

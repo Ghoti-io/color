@@ -298,7 +298,8 @@ def tag_mft2_cmyk_saturation():
 
 
 def xyz_to_lab_enc(X, Y, Z):
-    """ICC unit-interval Lab encoding used by this library's CLUT path."""
+    """PCSLAB on [0, 1] as lut16Type encodes it: L* 100 at FF00, a* and b*
+    0 at 8000 (ICC.1 10.10)."""
     eps = 216.0 / 24389.0
     kappa = 24389.0 / 27.0
     xr, yr, zr = X / 0.9642, Y / 1.0, Z / 0.8249
@@ -311,9 +312,9 @@ def xyz_to_lab_enc(X, Y, Z):
     a = 500.0 * (fx - fy)
     b = 200.0 * (fy - fz)
     return (
-        max(0.0, min(1.0, L / 100.0)),
-        max(0.0, min(1.0, (a + 128.0) / 255.0)),
-        max(0.0, min(1.0, (b + 128.0) / 255.0)),
+        max(0.0, min(1.0, L / 100.0 * 65280.0 / 65535.0)),
+        max(0.0, min(1.0, (a + 128.0) * 256.0 / 65535.0)),
+        max(0.0, min(1.0, (b + 128.0) * 256.0 / 65535.0)),
     )
 
 
@@ -382,9 +383,9 @@ def tag_mft2_rgb_lab_b2a():
     for li in range(grid):
         for ai in range(grid):
             for bi in range(grid):
-                L = (li / (grid - 1)) * 100.0
-                a = (ai / (grid - 1)) * 255.0 - 128.0
-                b = (bi / (grid - 1)) * 255.0 - 128.0
+                L = (li / (grid - 1)) * 100.0 * 65535.0 / 65280.0
+                a = (ai / (grid - 1)) * 65535.0 / 256.0 - 128.0
+                b = (bi / (grid - 1)) * 65535.0 / 256.0 - 128.0
                 fy = (L + 16.0) / 116.0
                 fx = fy + a / 500.0
                 fz = fy - b / 200.0
@@ -465,6 +466,60 @@ def tag_mab_para_a():
     payload[28:32] = struct.pack(">I", off_a)  # A
     body = a * 3 + b * 3
     return bytes(payload) + body
+
+
+def tag_curv_gamma(g: float) -> bytes:
+    """curveType with one u8Fixed8 entry, padded to four bytes."""
+    return b"curv" + b"\0" * 4 + struct.pack(">IHH", 1, int(round(g * 256)), 0)
+
+
+def clut_block(grids, rows) -> bytes:
+    out = bytearray(bytes(grids) + b"\0" * (16 - len(grids)))
+    out += bytes([2, 0, 0, 0])
+    for triple in rows:
+        for v in triple:
+            out += struct.pack(">H", int(round(max(0.0, min(1.0, v)) * 65535.0)))
+    out += b"\0" * pad4(len(out))
+    return bytes(out)
+
+
+def tag_full(sig: bytes, b_set, matrix, m_set, clut, a_set) -> bytes:
+    """lutAtoBType or lutBtoAType with all five elements."""
+    matrix_block = b"".join(s15f16(v) for v in matrix)
+    body = bytearray()
+    offsets = []
+    for block in (b"".join(b_set), matrix_block, b"".join(m_set), clut,
+                  b"".join(a_set)):
+        offsets.append(32 + len(body))
+        body += block
+    head = sig + b"\0" * 4 + bytes([3, 3, 0, 0])
+    head += struct.pack(">5I", *offsets)
+    return head + bytes(body)
+
+
+# A matrix that mixes the channels and has offsets, on encoded values.
+FULL_MATRIX = (0.40, 0.20, 0.10,
+               0.15, 0.55, 0.05,
+               0.05, 0.10, 0.50,
+               0.02, 0.01, 0.03)
+FULL_GRIDS = (2, 3, 4)
+
+
+def full_clut() -> bytes:
+    """Unequal grid points; not linear, so the stage order shows."""
+    rows = []
+    for r in range(FULL_GRIDS[0]):
+        for g in range(FULL_GRIDS[1]):
+            for b in range(FULL_GRIDS[2]):
+                x = r / (FULL_GRIDS[0] - 1)
+                y = g / (FULL_GRIDS[1] - 1)
+                z = b / (FULL_GRIDS[2] - 1)
+                rows.append((0.8 * x + 0.1 * y * z, y * y, 0.5 * z + 0.3 * x))
+    return clut_block(FULL_GRIDS, rows)
+
+
+def tag_full_curves(g):
+    return [tag_curv_gamma(g), tag_curv_gamma(g), tag_curv_gamma(g)]
 
 
 def main() -> None:
@@ -564,6 +619,26 @@ def main() -> None:
     )
     with open(os.path.join(OUT, "rgb_mab_para.icc"), "wb") as f:
         f.write(rgb_para)
+
+    full = build_profile(
+        b"RGB ",
+        [
+            (b"desc", tag_desc("Ghoti test RGB mAB and mBA")),
+            (b"cprt", tag_text("No copyright, use freely.")),
+            (b"wtpt", tag_xyz(D50_XYZ)),
+            (b"A2B1", tag_full(b"mAB ", tag_full_curves(1.25), FULL_MATRIX,
+                               tag_full_curves(1.5), full_clut(),
+                               tag_full_curves(2.0))),
+            (b"B2A1", tag_full(b"mBA ", tag_full_curves(1.25), FULL_MATRIX,
+                               tag_full_curves(1.5), full_clut(),
+                               tag_full_curves(2.0))),
+        ],
+        "Ghoti test RGB mAB and mBA",
+        version=0x04400000,
+        profile_class=b"mntr",
+    )
+    with open(os.path.join(OUT, "rgb_full.icc"), "wb") as f:
+        f.write(full)
 
     print("wrote cmyk_mft2.icc (%d bytes)" % len(cmyk))
     print("wrote cmyk_abs.icc (%d bytes)" % len(cmyk_abs))

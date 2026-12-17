@@ -36,6 +36,8 @@
 
 #include <cmath>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -492,6 +494,112 @@ TEST(Gamut, SingularOnesAreRefused) {
   EXPECT_EQ(gcol_gamut_to_xyz(&zero.gamut, m), GCOL_ERR_INVALID);
 }
 
+/* ---- LUT profiles ------------------------------------------------------- */
+
+namespace {
+
+Bytes fixture(const char * name) {
+  std::ifstream f(
+      std::string(GCOL_TEST_DATA "/icc/") + name, std::ios::binary);
+  return Bytes((std::istreambuf_iterator<char>(f)),
+      std::istreambuf_iterator<char>());
+}
+
+/** The D50 XYZ a profile's table gives @p device, read back out of a linear
+ * sRGB destination. */
+void lut_xyz(const char * name, const float device[3], uint32_t flags,
+    double xyz[3]) {
+  const Profile p(fixture(name));
+  const GCOL_Color_Info lin =
+      rgb(GCOL_PRIMARIES_SRGB, GCOL_TRANSFER_LINEAR);
+  GCOL_Transform * x = nullptr;
+  ASSERT_EQ(gcol_transform_create_icc(nullptr, p.p, &lin,
+                GCOL_INTENT_RELATIVE_COLORIMETRIC, flags,
+                GCOL_CMYK_POLARITY_UNKNOWN, &x),
+      GCOL_OK);
+  const GCOL_Sample_Layout l = {GCOL_SAMPLE_FLOAT32, 3, GCOL_PIXEL_RGB};
+  float out[3];
+  EXPECT_EQ(gcol_transform_apply(x, &l, device, &l, out, 1), GCOL_OK);
+  gcol_transform_free(x);
+  double m[9], a[9];
+  const GCOL_Chromaticity d50 = {0.9642 / 2.7891, 1.0 / 2.7891};
+  ASSERT_EQ(gcol_gamut_to_xyz(&lin.gamut, m), GCOL_OK);
+  ASSERT_EQ(gcol_chromatic_adapt(lin.gamut.white, d50, GCOL_CAT_BRADFORD, a),
+      GCOL_OK);
+  double native[3];
+  for (int i = 0; i < 3; i++) {
+    native[i] = m[3 * i] * out[0] + m[3 * i + 1] * out[1] +
+        m[3 * i + 2] * out[2];
+  }
+  for (int i = 0; i < 3; i++) {
+    xyz[i] = a[3 * i] * native[0] + a[3 * i + 1] * native[1] +
+        a[3 * i + 2] * native[2];
+  }
+}
+
+} // namespace
+
+/* The expected numbers are littleCMS 2.16's (make check-lcms). */
+TEST(Lut, EveryStageOfMabInOrder) {
+  const float device[3] = {0.9f, 0.45f, 0.2f};
+  double xyz[3];
+  lut_xyz("rgb_full.icc", device, GCOL_TRANSFORM_TETRAHEDRAL, xyz);
+  EXPECT_NEAR(xyz[0], 0.352746, 1e-4);
+  EXPECT_NEAR(xyz[1], 0.131120, 1e-4);
+  EXPECT_NEAR(xyz[2], 0.151416, 1e-4);
+  lut_xyz("rgb_full.icc", device, 0, xyz);
+  EXPECT_NEAR(xyz[0], 0.351738, 1e-4); /* Multilinear. */
+}
+
+TEST(Lut, MbaRunsBackwardsThroughItsStages) {
+  /* Linear sRGB (1, 1, 1) is the D50 white in the PCS; littleCMS takes XYZ
+   * (0.9, 1.0, 0.8) to (0.015998, 0.007626, 0.011573), checked here through
+   * the same source space. */
+  const Profile p(fixture("rgb_full.icc"));
+  GCOL_Color_Info lin = rgb(GCOL_PRIMARIES_SRGB, GCOL_TRANSFER_LINEAR);
+  double m[9], a[9], inv[9], want[3] = {0.9, 1.0, 0.8};
+  const GCOL_Chromaticity d50 = {0.9642 / 2.7891, 1.0 / 2.7891};
+  ASSERT_EQ(gcol_gamut_to_xyz(&lin.gamut, m), GCOL_OK);
+  ASSERT_EQ(gcol_chromatic_adapt(lin.gamut.white, d50, GCOL_CAT_BRADFORD, a),
+      GCOL_OK);
+  double am[9];
+  for (int r = 0; r < 3; r++) {
+    for (int c = 0; c < 3; c++) {
+      am[3 * r + c] = a[3 * r] * m[c] + a[3 * r + 1] * m[3 + c] +
+          a[3 * r + 2] * m[6 + c];
+    }
+  }
+  const double det = am[0] * (am[4] * am[8] - am[5] * am[7]) -
+      am[1] * (am[3] * am[8] - am[5] * am[6]) +
+      am[2] * (am[3] * am[7] - am[4] * am[6]);
+  inv[0] = (am[4] * am[8] - am[5] * am[7]) / det;
+  inv[1] = (am[2] * am[7] - am[1] * am[8]) / det;
+  inv[2] = (am[1] * am[5] - am[2] * am[4]) / det;
+  inv[3] = (am[5] * am[6] - am[3] * am[8]) / det;
+  inv[4] = (am[0] * am[8] - am[2] * am[6]) / det;
+  inv[5] = (am[2] * am[3] - am[0] * am[5]) / det;
+  inv[6] = (am[3] * am[7] - am[4] * am[6]) / det;
+  inv[7] = (am[1] * am[6] - am[0] * am[7]) / det;
+  inv[8] = (am[0] * am[4] - am[1] * am[3]) / det;
+  float in[3];
+  for (int i = 0; i < 3; i++) {
+    in[i] = (float)(inv[3 * i] * want[0] + inv[3 * i + 1] * want[1] +
+        inv[3 * i + 2] * want[2]);
+  }
+  GCOL_Transform * x = nullptr;
+  ASSERT_EQ(gcol_transform_create_to_icc(nullptr, &lin, p.p,
+                GCOL_INTENT_RELATIVE_COLORIMETRIC, GCOL_TRANSFORM_TETRAHEDRAL,
+                GCOL_CMYK_POLARITY_UNKNOWN, &x),
+      GCOL_OK);
+  const GCOL_Sample_Layout l = {GCOL_SAMPLE_FLOAT32, 3, GCOL_PIXEL_RGB};
+  float out[3];
+  EXPECT_EQ(gcol_transform_apply(x, &l, in, &l, out, 1), GCOL_OK);
+  gcol_transform_free(x);
+  EXPECT_NEAR(out[0], 0.015998, 3e-5);
+  EXPECT_NEAR(out[1], 0.007626, 3e-5);
+  EXPECT_NEAR(out[2], 0.011573, 3e-5);
+}
+
 /* ---- arguments ---------------------------------------------------------- */
 
 TEST(Arguments, OutOfRangeValuesAreRefused) {
@@ -507,7 +615,7 @@ TEST(Arguments, OutOfRangeValuesAreRefused) {
     return r;
   };
   EXPECT_EQ(create(ok, ok, 1, 0x80000000u), GCOL_ERR_INVALID);
-  EXPECT_EQ(create(ok, ok, 1, 16u), GCOL_ERR_INVALID);
+  EXPECT_EQ(create(ok, ok, 1, 32u), GCOL_ERR_INVALID);
   EXPECT_EQ(create(ok, ok, (int)GCOL_INTENT_COUNT, 0), GCOL_ERR_INVALID);
   GCOL_Color_Info bad = ok;
   bad.transfer = GCOL_TRANSFER_COUNT;

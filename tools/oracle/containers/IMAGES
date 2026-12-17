@@ -24,7 +24,7 @@ argyll	localhost/ghoti-color-oracle-argyll:3.3.0	Lookup ICC or CAL colors, Versi
 # image against liblcms2). This is the CMM that can judge ICC v4 mAB /
 # parametricCurveType fixtures Argyll refuses. Not linked into the library —
 # independence from lcms2 stays structural; the gate compares two programs.
-lcms2	localhost/ghoti-color-oracle-lcms2:2.16	LittleCMS 2.16	ICC matrix/TRC, v2 LUT, and v4 mAB device→PCS lookups via liblcms2
+lcms2	localhost/ghoti-color-oracle-lcms2:2.16	LittleCMS 2.16	ICC matrix/TRC, v2 LUT, and v4 mAB device→PCS and PCS→device lookups via liblcms2
 
 # libtiff 4.7.0 (Debian). The SGI LogLuv reference: libtiff's SGILog codec is
 # Larson's own. logluv_vectors (built into the image) writes codes and reads

@@ -25,20 +25,31 @@
 
 #include "icc_internal.h"
 
-/** Multi-dimensional LUT recovered from mft1 / mft2 / mAB / mBA. */
+/**
+ * Multi-dimensional LUT recovered from mft1 / mft2 / mAB / mBA.
+ *
+ * The stages a sample passes, each absent when the tag has none:
+ *   mft        matrix (PCSXYZ input only), input tables, CLUT, output tables
+ *   mAB        A curves, CLUT, M curves, matrix, B curves
+ *   mBA        B curves, matrix, M curves, CLUT, A curves
+ */
 struct gcol_icc_lut_s {
   uint8_t input_chan;  ///< 1..4.
   uint8_t output_chan; ///< 1..4 (PCS XYZ/Lab, or device for B2A).
-  uint8_t grid;        ///< CLUT points per axis; 0 when no CLUT.
-  uint8_t clut_precision; ///< 1 or 2: bytes per CLUT sample (mft/mAB).
-  bool has_matrix;     ///< Apply e[] after M curves (mft) or mid matrix (mAB).
-  bool pcs_lab;        ///< Output is ICC Lab encoding rather than XYZ.
+  uint8_t grid[4];     ///< CLUT points per input; 0 when no CLUT.
+  bool has_matrix;
+  bool b_to_a;         ///< mBA's order of stages.
+  bool mft;            ///< mft1 or mft2's order of stages.
+  bool xyz8;           ///< PCSXYZ samples are 8-bit (code/128): mft1.
+  bool lab_legacy;     ///< PCSLAB samples use mft2's 16-bit encoding.
+  bool pcs_lab;        ///< The PCS is Lab rather than XYZ.
   bool pcs_to_device;  ///< True for B2A (PCS in → device out).
-  double e[9];         ///< Row-major 3x3; identity when unused.
-  gcol_icc_curve_t * in_curves;  ///< length input_chan; may be NULL.
-  gcol_icc_curve_t * m_curves;   ///< length output_chan; may be NULL (mAB).
-  gcol_icc_curve_t * out_curves; ///< length output_chan; may be NULL.
-  /** CLUT samples as unit-interval doubles, length grid^input * output. */
+  double e[12];        ///< Row-major 3x3, then the three offsets.
+  gcol_icc_curve_t * in_curves;  ///< length input_chan.
+  gcol_icc_curve_t * m_curves;   ///< length 3; NULL for mft.
+  gcol_icc_curve_t * out_curves; ///< length output_chan.
+  /** CLUT samples as unit-interval doubles, the first input varying
+   * slowest. */
   double * clut;
   size_t clut_count;
 };
@@ -56,15 +67,16 @@ GCOL_Result gcol_icc_lut_parse(const GCOL_Allocator * alloc,
 /**
  * Apply device values in [0,1] through the LUT to PCS (XYZ or Lab→XYZ).
  * @p device length is lut->input_chan; @p xyz receives three XYZ values.
+ * @p tetrahedral selects the CLUT interpolation.
  */
 GCOL_Result gcol_icc_lut_apply(const gcol_icc_lut_t * lut,
-    const double * device, double xyz[3]);
+    const double * device, bool tetrahedral, double xyz[3]);
 
 /**
  * Apply PCS XYZ through a BToA LUT to device values in [0,1].
  * @p device length is lut->output_chan.
  */
 GCOL_Result gcol_icc_lut_apply_b2a(const gcol_icc_lut_t * lut,
-    const double xyz[3], double * device);
+    const double xyz[3], bool tetrahedral, double * device);
 
 #endif /* GHOTI_IO_GCOL_ICC_LUT_H */

@@ -504,7 +504,7 @@ static void copy_info(GCOL_Color_Info * dst, const GCOL_Color_Info * src) {
 
 #define GCOL_TRANSFORM_FLAGS                                             \
   (GCOL_TRANSFORM_CLIP | GCOL_TRANSFORM_BPC | GCOL_TRANSFORM_TONE_MAP |  \
-      GCOL_TRANSFORM_NEGATIVE_UNMIRRORED)
+      GCOL_TRANSFORM_NEGATIVE_UNMIRRORED | GCOL_TRANSFORM_TETRAHEDRAL)
 
 /* The arguments every create function takes. */
 static bool arguments_ok(
@@ -935,7 +935,8 @@ GCOL_API GCOL_Result gcol_transform_apply(const GCOL_Transform * xform,
       xyz[1] /= xform->abs_scale[1];
       xyz[2] /= xform->abs_scale[2];
       double device[4] = {0, 0, 0, 0};
-      GCOL_Result lr = gcol_icc_lut_apply_b2a(xform->lut, xyz, device);
+      GCOL_Result lr = gcol_icc_lut_apply_b2a(xform->lut, xyz,
+          (xform->flags & GCOL_TRANSFORM_TETRAHEDRAL) != 0u, device);
       if (lr != GCOL_OK) {
         return lr;
       }
@@ -968,7 +969,8 @@ GCOL_API GCOL_Result gcol_transform_apply(const GCOL_Transform * xform,
         device[c] = v;
       }
       double xyz[3];
-      GCOL_Result lr = gcol_icc_lut_apply(xform->lut, device, xyz);
+      GCOL_Result lr = gcol_icc_lut_apply(xform->lut, device,
+          (xform->flags & GCOL_TRANSFORM_TETRAHEDRAL) != 0u, xyz);
       if (lr != GCOL_OK) {
         return lr;
       }

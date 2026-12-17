@@ -307,6 +307,11 @@ static GCOL_Result load_a2b_tag(const GCOL_Allocator * alloc,
     alloc->free_fn(alloc->ctx, lut);
     return lr;
   }
+  if (!lut->mft && lut->b_to_a != pcs_to_device) {
+    gcol_icc_lut_clear(lut, alloc);
+    alloc->free_fn(alloc->ctx, lut);
+    return GCOL_ERR_CORRUPT;
+  }
   uint8_t expect = 0;
   if (data_space == GCOL_ICC_SIG_RGB) {
     expect = 3;

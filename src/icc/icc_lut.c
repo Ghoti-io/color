@@ -68,7 +68,7 @@ void gcol_icc_lut_clear(gcol_icc_lut_t * lut, const GCOL_Allocator * alloc) {
     alloc->free_fn(alloc->ctx, lut->in_curves);
   }
   if (lut->m_curves) {
-    for (uint8_t i = 0; i < lut->output_chan; i++) {
+    for (uint8_t i = 0; i < 3u; i++) {
       gcol_icc_curve_clear(&lut->m_curves[i], alloc);
     }
     alloc->free_fn(alloc->ctx, lut->m_curves);
@@ -179,18 +179,16 @@ static GCOL_Result alloc_identity_curves(const GCOL_Allocator * alloc,
   return GCOL_OK;
 }
 
-static size_t clut_len(uint8_t grid, uint8_t in_ch, uint8_t out_ch) {
-  size_t n = 1;
+/* Entries in a CLUT, or 0 when that does not fit a size_t. */
+static size_t clut_len(const uint8_t grid[4], uint8_t in_ch, uint8_t out_ch) {
+  size_t n = out_ch;
   for (uint8_t i = 0; i < in_ch; i++) {
-    if (n > (SIZE_MAX / (size_t)grid)) {
+    if (n > (SIZE_MAX / sizeof(double)) / (size_t)grid[i]) {
       return 0;
     }
-    n *= (size_t)grid;
+    n *= (size_t)grid[i];
   }
-  if (n > (SIZE_MAX / (size_t)out_ch)) {
-    return 0;
-  }
-  return n * (size_t)out_ch;
+  return n;
 }
 
 static GCOL_Result parse_mft(const GCOL_Allocator * alloc,
@@ -215,8 +213,11 @@ static GCOL_Result parse_mft(const GCOL_Allocator * alloc,
   gcol_icc_lut_clear(out, alloc);
   out->input_chan = in_ch;
   out->output_chan = out_ch;
-  out->grid = grid;
+  memset(out->grid, grid, in_ch);
   out->pcs_lab = pcs_lab;
+  out->mft = true;
+  out->xyz8 = !is16;
+  out->lab_legacy = is16 != 0;
   out->has_matrix = true;
   for (int i = 0; i < 9; i++) {
     out->e[i] = gcol_icc_read_s15f16(tag + 12 + (size_t)i * 4u);
@@ -281,13 +282,13 @@ static GCOL_Result parse_mft(const GCOL_Allocator * alloc,
     pos += bytes;
   }
 
-  size_t nclut = clut_len(grid, in_ch, out_ch);
+  size_t nclut = clut_len(out->grid, in_ch, out_ch);
   if (nclut == 0u) {
     gcol_icc_lut_clear(out, alloc);
     return GCOL_ERR_LIMIT;
   }
   size_t clut_bytes = is16 ? nclut * 2u : nclut;
-  if (pos + clut_bytes > tag_size) {
+  if (pos > tag_size || clut_bytes > tag_size - pos) {
     gcol_icc_lut_clear(out, alloc);
     return GCOL_ERR_CORRUPT;
   }
@@ -297,7 +298,6 @@ static GCOL_Result parse_mft(const GCOL_Allocator * alloc,
     return GCOL_ERR_OOM;
   }
   out->clut_count = nclut;
-  out->clut_precision = is16 ? 2u : 1u;
   for (size_t i = 0; i < nclut; i++) {
     if (is16) {
       out->clut[i] = (double)gcol_icc_read_u16(tag + pos + i * 2u) / 65535.0;
@@ -367,120 +367,111 @@ static GCOL_Result read_curve_set(const GCOL_Allocator * alloc,
   return GCOL_OK;
 }
 
+static GCOL_Result parse_clut(const GCOL_Allocator * alloc,
+    const GCOL_Limits * lim, const unsigned char * tag, size_t tag_size,
+    uint32_t off_clut, gcol_icc_lut_t * out) {
+  if (tag_size < 20u || (size_t)off_clut > tag_size - 20u) {
+    return GCOL_ERR_CORRUPT;
+  }
+  const unsigned char * c = tag + off_clut;
+  const uint8_t precision = c[16];
+  if (precision != 1u && precision != 2u) {
+    return GCOL_ERR_CORRUPT;
+  }
+  /* One count of grid points per input; they need not agree. */
+  for (uint8_t i = 0; i < out->input_chan; i++) {
+    if (c[i] < 2u) {
+      return GCOL_ERR_CORRUPT;
+    }
+    if ((size_t)c[i] > lim->lut_grid) {
+      return GCOL_ERR_LIMIT;
+    }
+    out->grid[i] = c[i];
+  }
+  const size_t nclut = clut_len(out->grid, out->input_chan, out->output_chan);
+  if (nclut == 0u) {
+    return GCOL_ERR_LIMIT;
+  }
+  const size_t data_off = (size_t)off_clut + 20u;
+  if (nclut > (tag_size - data_off) / precision) {
+    return GCOL_ERR_CORRUPT;
+  }
+  out->clut = (double *)gcol_alloc(alloc, nclut, sizeof(double));
+  if (!out->clut) {
+    return GCOL_ERR_OOM;
+  }
+  out->clut_count = nclut;
+  for (size_t i = 0; i < nclut; i++) {
+    if (precision == 1u) {
+      out->clut[i] = (double)tag[data_off + i] / 255.0;
+    }
+    else {
+      out->clut[i] =
+          (double)gcol_icc_read_u16(tag + data_off + i * 2u) / 65535.0;
+    }
+  }
+  return GCOL_OK;
+}
+
+/* lutAtoBType and lutBtoAType (ICC.1 10.12, 10.13) share a layout: offsets to
+ * B curves, matrix, M curves, CLUT and A curves.  B and M are on the PCS
+ * side, A on the device side. */
 static GCOL_Result parse_mab(const GCOL_Allocator * alloc,
     const GCOL_Limits * lim, const unsigned char * tag, size_t tag_size,
-    bool pcs_lab, gcol_icc_lut_t * out) {
-  /* lutAtoBType / lutBtoAType share this layout. B→A is accepted so fixtures
-   * read; transforms into PCS use A→B tags selected by the parser. */
+    bool b_to_a, bool pcs_lab, gcol_icc_lut_t * out) {
   if (tag_size < 32u) {
     return GCOL_ERR_CORRUPT;
   }
-  uint8_t in_ch = tag[8];
-  uint8_t out_ch = tag[9];
+  const uint8_t in_ch = tag[8];
+  const uint8_t out_ch = tag[9];
   if (in_ch < 1u || in_ch > 4u || out_ch < 1u || out_ch > 4u) {
     return GCOL_ERR_UNSUPPORTED;
   }
-  uint32_t off_b = gcol_icc_read_u32(tag + 12);
-  uint32_t off_mat = gcol_icc_read_u32(tag + 16);
-  uint32_t off_m = gcol_icc_read_u32(tag + 20);
-  uint32_t off_clut = gcol_icc_read_u32(tag + 24);
-  uint32_t off_a = gcol_icc_read_u32(tag + 28);
+  const uint32_t off_b = gcol_icc_read_u32(tag + 12);
+  const uint32_t off_mat = gcol_icc_read_u32(tag + 16);
+  const uint32_t off_m = gcol_icc_read_u32(tag + 20);
+  const uint32_t off_clut = gcol_icc_read_u32(tag + 24);
+  const uint32_t off_a = gcol_icc_read_u32(tag + 28);
+  const uint8_t pcs_ch = b_to_a ? in_ch : out_ch;
+  if (pcs_ch != 3u || off_b == 0u ||
+      (off_clut == 0u && in_ch != out_ch)) {
+    return GCOL_ERR_CORRUPT;
+  }
 
   gcol_icc_lut_clear(out, alloc);
   out->input_chan = in_ch;
   out->output_chan = out_ch;
   out->pcs_lab = pcs_lab;
-  out->e[0] = out->e[4] = out->e[8] = 1.0;
+  out->b_to_a = b_to_a;
 
-  GCOL_Result r =
-      read_curve_set(alloc, lim, tag, tag_size, off_a, in_ch, &out->in_curves);
-  if (r != GCOL_OK) {
-    gcol_icc_lut_clear(out, alloc);
-    return r;
+  GCOL_Result r = read_curve_set(alloc, lim, tag, tag_size,
+      b_to_a ? off_b : off_a, in_ch, &out->in_curves);
+  if (r == GCOL_OK) {
+    r = read_curve_set(
+        alloc, lim, tag, tag_size, off_m, 3u, &out->m_curves);
   }
-  r = read_curve_set(
-      alloc, lim, tag, tag_size, off_m, out_ch, &out->m_curves);
-  if (r != GCOL_OK) {
-    gcol_icc_lut_clear(out, alloc);
-    return r;
+  if (r == GCOL_OK) {
+    r = read_curve_set(alloc, lim, tag, tag_size, b_to_a ? off_a : off_b,
+        out_ch, &out->out_curves);
   }
-  r = read_curve_set(
-      alloc, lim, tag, tag_size, off_b, out_ch, &out->out_curves);
-  if (r != GCOL_OK) {
-    gcol_icc_lut_clear(out, alloc);
-    return r;
-  }
-
-  if (off_mat != 0u) {
-    if ((size_t)off_mat + 12u * 4u > tag_size) {
-      gcol_icc_lut_clear(out, alloc);
-      return GCOL_ERR_CORRUPT;
+  if (r == GCOL_OK && off_mat != 0u) {
+    if (tag_size < 48u || (size_t)off_mat > tag_size - 48u) {
+      r = GCOL_ERR_CORRUPT;
     }
-    /* 3x3 matrix + 3 offsets; ignore offsets (absolute intent). */
-    for (int i = 0; i < 9; i++) {
-      out->e[i] = gcol_icc_read_s15f16(tag + off_mat + (size_t)i * 4u);
-    }
-    out->has_matrix = true;
-  }
-
-  if (off_clut != 0u) {
-    if ((size_t)off_clut + 20u > tag_size) {
-      gcol_icc_lut_clear(out, alloc);
-      return GCOL_ERR_CORRUPT;
-    }
-    const unsigned char * c = tag + off_clut;
-    uint8_t grid = c[0];
-    /* Bytes 1..15: grid points per dimension (we require equal). */
-    for (uint8_t i = 1; i < in_ch; i++) {
-      if (c[i] != grid) {
-        gcol_icc_lut_clear(out, alloc);
-        return GCOL_ERR_UNSUPPORTED;
+    else {
+      for (int i = 0; i < 12; i++) {
+        out->e[i] = gcol_icc_read_s15f16(tag + off_mat + (size_t)i * 4u);
       }
-    }
-    uint8_t precision = c[16];
-    if (grid < 2u || (precision != 1u && precision != 2u)) {
-      gcol_icc_lut_clear(out, alloc);
-      return GCOL_ERR_CORRUPT;
-    }
-    if ((size_t)grid > lim->lut_grid) {
-      gcol_icc_lut_clear(out, alloc);
-      return GCOL_ERR_LIMIT;
-    }
-    out->grid = grid;
-    size_t nclut = clut_len(grid, in_ch, out_ch);
-    if (nclut == 0u) {
-      gcol_icc_lut_clear(out, alloc);
-      return GCOL_ERR_LIMIT;
-    }
-    size_t data_off = off_clut + 20u;
-    size_t clut_bytes = (precision == 1u) ? nclut : nclut * 2u;
-    if (data_off + clut_bytes > tag_size) {
-      gcol_icc_lut_clear(out, alloc);
-      return GCOL_ERR_CORRUPT;
-    }
-    out->clut = (double *)gcol_alloc(alloc, nclut, sizeof(double));
-    if (!out->clut) {
-      gcol_icc_lut_clear(out, alloc);
-      return GCOL_ERR_OOM;
-    }
-    out->clut_count = nclut;
-    out->clut_precision = precision;
-    for (size_t i = 0; i < nclut; i++) {
-      if (precision == 1u) {
-        out->clut[i] = (double)tag[data_off + i] / 255.0;
-      } else {
-        out->clut[i] =
-            (double)gcol_icc_read_u16(tag + data_off + i * 2u) / 65535.0;
-      }
+      out->has_matrix = true;
     }
   }
-
-  /* Must have something that produces PCS: B curves alone, or CLUT. */
-  if (out->grid == 0u && off_b == 0u) {
+  if (r == GCOL_OK && off_clut != 0u) {
+    r = parse_clut(alloc, lim, tag, tag_size, off_clut, out);
+  }
+  if (r != GCOL_OK) {
     gcol_icc_lut_clear(out, alloc);
-    return GCOL_ERR_UNSUPPORTED;
   }
-  return GCOL_OK;
+  return r;
 }
 
 GCOL_Result gcol_icc_lut_parse(const GCOL_Allocator * alloc,
@@ -500,56 +491,106 @@ GCOL_Result gcol_icc_lut_parse(const GCOL_Allocator * alloc,
     return parse_mft(alloc, lim, tag, tag_size, 1, pcs_lab, out);
   }
   if (sig == GCOL_ICC_SIG_MAB || sig == GCOL_ICC_SIG_MBA) {
-    return parse_mab(alloc, lim, tag, tag_size, pcs_lab, out);
+    return parse_mab(
+        alloc, lim, tag, tag_size, sig == GCOL_ICC_SIG_MBA, pcs_lab, out);
   }
   return GCOL_ERR_UNSUPPORTED;
 }
 
-/** Multilinear CLUT interpolation. */
-static void clut_sample(const gcol_icc_lut_t * lut, const double * in,
-    double * out) {
-  const uint8_t n = lut->input_chan;
-  const uint8_t m = lut->output_chan;
-  const uint8_t g = lut->grid;
-  double coord[4];
-  size_t idx0[4];
-  size_t idx1[4];
-  double t[4];
-  for (uint8_t i = 0; i < n; i++) {
-    coord[i] = clamp01(in[i]) * (double)(g - 1u);
-    idx0[i] = (size_t)coord[i];
-    if (idx0[i] >= (size_t)(g - 1u)) {
-      idx0[i] = (size_t)(g - 2u);
+/* The cell of @p in: its low node on each input and the place within it. */
+static void clut_cell(const gcol_icc_lut_t * lut, const double * in,
+    size_t idx[4], double t[4]) {
+  for (uint8_t i = 0; i < lut->input_chan; i++) {
+    const size_t g = lut->grid[i];
+    const double coord = clamp01(in[i]) * (double)(g - 1u);
+    idx[i] = (size_t)coord;
+    if (idx[i] >= g - 1u) {
+      idx[i] = g - 2u;
     }
-    idx1[i] = idx0[i] + 1u;
-    t[i] = coord[i] - (double)idx0[i];
+    t[i] = coord - (double)idx[i];
   }
+}
 
-  const size_t corners = (size_t)1u << n;
-  for (uint8_t o = 0; o < m; o++) {
+/* Add @p weight of the node idx + high (one bit per input). */
+static void clut_add(const gcol_icc_lut_t * lut, const size_t idx[4],
+    unsigned high, double weight, double * out) {
+  size_t flat = 0;
+  for (uint8_t i = 0; i < lut->input_chan; i++) {
+    flat = flat * (size_t)lut->grid[i] + idx[i] + ((high >> i) & 1u);
+  }
+  for (uint8_t o = 0; o < lut->output_chan; o++) {
+    out[o] += weight * lut->clut[flat * (size_t)lut->output_chan + (size_t)o];
+  }
+}
+
+/*
+ * CLUT interpolation.  ICC.1 leaves the method to the CMM, and two are in use:
+ * multilinear over the whole cell, and, asked for with @p tetrahedral, linear
+ * over the tetrahedron of the cell that holds the point (the last three
+ * inputs; a fourth is interpolated linearly between two of those), which is
+ * littleCMS's.
+ */
+static void clut_sample(const gcol_icc_lut_t * lut, const double * in,
+    bool tetrahedral, double * out) {
+  const uint8_t n = lut->input_chan;
+  size_t idx[4];
+  double t[4];
+  clut_cell(lut, in, idx, t);
+  for (uint8_t o = 0; o < lut->output_chan; o++) {
     out[o] = 0.0;
   }
-  for (size_t mask = 0; mask < corners; mask++) {
-    size_t flat = 0;
-    double w = 1.0;
-    for (uint8_t i = 0; i < n; i++) {
-      size_t ix = (mask & ((size_t)1u << i)) ? idx1[i] : idx0[i];
-      flat = flat * (size_t)g + ix;
-      w *= (mask & ((size_t)1u << i)) ? t[i] : (1.0 - t[i]);
+  if (!tetrahedral || n < 3u) {
+    for (unsigned mask = 0; mask < (1u << n); mask++) {
+      double w = 1.0;
+      for (uint8_t i = 0; i < n; i++) {
+        w *= (mask >> i) & 1u ? t[i] : 1.0 - t[i];
+      }
+      clut_add(lut, idx, mask, w, out);
     }
-    for (uint8_t o = 0; o < m; o++) {
-      out[o] += w * lut->clut[flat * (size_t)m + (size_t)o];
+    return;
+  }
+  const unsigned first = n - 3u; /* 0 or 1 inputs outside the tetrahedron. */
+  /* The three inner inputs, largest place in the cell first. */
+  unsigned order[3] = {first, first + 1u, first + 2u};
+  for (int i = 1; i < 3; i++) {
+    for (int j = i; j > 0 && t[order[j]] > t[order[j - 1]]; j--) {
+      const unsigned swap = order[j];
+      order[j] = order[j - 1];
+      order[j - 1] = swap;
+    }
+  }
+  for (unsigned outer = 0; outer <= first; outer++) {
+    const double share =
+        first == 0u ? 1.0 : (outer ? t[0] : 1.0 - t[0]);
+    unsigned high = outer;
+    double previous = 1.0;
+    for (int k = 0; k <= 3; k++) {
+      const double next = k < 3 ? t[order[k]] : 0.0;
+      clut_add(lut, idx, high, share * (previous - next), out);
+      previous = next;
+      if (k < 3) {
+        high |= 1u << order[k];
+      }
     }
   }
 }
 
-static void lab_encoded_to_xyz(const double lab_enc[3], double xyz[3]) {
-  /* ICC PCS Lab: L_enc in [0,1] → L* = L_enc * 100; a/b_enc → a* = a*255-128
-   * when stored as 8-bit; for 16-bit unit-interval CLUT output the common
-   * encoding is L = enc*100, a = enc*255-128, b = enc*255-128. */
-  const double L = lab_enc[0] * 100.0;
-  const double a = lab_enc[1] * 255.0 - 128.0;
-  const double b = lab_enc[2] * 255.0 - 128.0;
+/* PCSLAB (ICC.1 6.3.4.2): L* spans 0..100 and a* and b* -128..127 over the
+ * whole code range, except in mft2 whose 16-bit codes put 100 at FF00 and
+ * 127 + 255/256 at FFFF. */
+static void lab_scales(
+    const gcol_icc_lut_t * lut, double * l_range, double * ab_range) {
+  *l_range = lut->lab_legacy ? 100.0 * 65535.0 / 65280.0 : 100.0;
+  *ab_range = lut->lab_legacy ? 65535.0 / 256.0 : 255.0;
+}
+
+static void lab_encoded_to_xyz(
+    const gcol_icc_lut_t * lut, const double enc[3], double xyz[3]) {
+  double l_range, ab_range;
+  lab_scales(lut, &l_range, &ab_range);
+  const double L = enc[0] * l_range;
+  const double a = enc[1] * ab_range - 128.0;
+  const double b = enc[2] * ab_range - 128.0;
   const double eps = 216.0 / 24389.0;
   const double kappa = 24389.0 / 27.0;
   const double fy = (L + 16.0) / 116.0;
@@ -564,7 +605,10 @@ static void lab_encoded_to_xyz(const double lab_enc[3], double xyz[3]) {
   xyz[2] = zr * 0.8249;
 }
 
-static void xyz_to_lab_encoded(const double xyz[3], double lab_enc[3]) {
+static void xyz_to_lab_encoded(
+    const gcol_icc_lut_t * lut, const double xyz[3], double enc[3]) {
+  double l_range, ab_range;
+  lab_scales(lut, &l_range, &ab_range);
   const double eps = 216.0 / 24389.0;
   const double kappa = 24389.0 / 27.0;
   double xr = xyz[0] / 0.9642;
@@ -576,166 +620,131 @@ static void xyz_to_lab_encoded(const double xyz[3], double lab_enc[3]) {
   const double L = 116.0 * fy - 16.0;
   const double a = 500.0 * (fx - fy);
   const double b = 200.0 * (fy - fz);
-  lab_enc[0] = clamp01(L / 100.0);
-  lab_enc[1] = clamp01((a + 128.0) / 255.0);
-  lab_enc[2] = clamp01((b + 128.0) / 255.0);
+  enc[0] = clamp01(L / l_range);
+  enc[1] = clamp01((a + 128.0) / ab_range);
+  enc[2] = clamp01((b + 128.0) / ab_range);
+}
+
+/* The PCSXYZ code of 1.0 on the unit interval the samples are held in:
+ * u8 codes are XYZ * 128, u16 codes u1Fixed15. */
+static double xyz_scale(const gcol_icc_lut_t * lut) {
+  return lut->xyz8 ? 255.0 / 128.0 : 65535.0 / 32768.0;
+}
+
+static GCOL_Result run_curves(
+    const gcol_icc_curve_t * curves, uint8_t n, double * v) {
+  if (!curves) {
+    return GCOL_OK;
+  }
+  for (uint8_t i = 0; i < n; i++) {
+    GCOL_Result r = gcol_icc_curve_decode(&curves[i], v[i], &v[i]);
+    if (r != GCOL_OK) {
+      return r;
+    }
+  }
+  return GCOL_OK;
+}
+
+/* The 3x3 and offsets of the PCS side, clipped as every stage is. */
+static void run_matrix(const gcol_icc_lut_t * lut, double v[3]) {
+  double t[3];
+  for (int i = 0; i < 3; i++) {
+    t[i] = lut->e[3 * i] * v[0] + lut->e[3 * i + 1] * v[1] +
+        lut->e[3 * i + 2] * v[2] + lut->e[9 + i];
+  }
+  for (int i = 0; i < 3; i++) {
+    v[i] = clamp01(t[i]);
+  }
+}
+
+/* Every stage between the encoded input and the encoded output; @p v holds
+ * four channels. */
+static GCOL_Result run_stages(
+    const gcol_icc_lut_t * lut, bool tetrahedral, double v[4]) {
+  GCOL_Result r;
+  /* mft's matrix applies to PCSXYZ input alone, and before the tables. */
+  if (lut->mft && lut->has_matrix && lut->pcs_to_device && !lut->pcs_lab) {
+    run_matrix(lut, v);
+  }
+  r = run_curves(lut->in_curves, lut->input_chan, v);
+  if (r == GCOL_OK && lut->b_to_a) {
+    if (lut->has_matrix) {
+      run_matrix(lut, v);
+    }
+    r = run_curves(lut->m_curves, 3u, v);
+  }
+  if (r != GCOL_OK) {
+    return r;
+  }
+  if (lut->clut) {
+    double mid[4] = {0.0, 0.0, 0.0, 0.0};
+    clut_sample(lut, v, tetrahedral, mid);
+    memcpy(v, mid, sizeof(mid));
+  }
+  if (!lut->mft && !lut->b_to_a) {
+    r = run_curves(lut->m_curves, 3u, v);
+    if (r != GCOL_OK) {
+      return r;
+    }
+    if (lut->has_matrix) {
+      run_matrix(lut, v);
+    }
+  }
+  return run_curves(lut->out_curves, lut->output_chan, v);
 }
 
 GCOL_Result gcol_icc_lut_apply(const gcol_icc_lut_t * lut,
-    const double * device, double xyz[3]) {
+    const double * device, bool tetrahedral, double xyz[3]) {
   if (!lut || !device || !xyz) {
     return GCOL_ERR_INVALID;
   }
-  double stage[4];
+  if (lut->output_chan < 3u) {
+    return GCOL_ERR_UNSUPPORTED;
+  }
+  double v[4] = {0.0, 0.0, 0.0, 0.0};
   for (uint8_t i = 0; i < lut->input_chan; i++) {
-    double v = clamp01(device[i]);
-    if (lut->in_curves) {
-      GCOL_Result r = gcol_icc_curve_decode(&lut->in_curves[i], v, &v);
-      if (r != GCOL_OK) {
-        return r;
-      }
-    }
-    stage[i] = clamp01(v);
+    v[i] = clamp01(device[i]);
   }
-
-  double mid[3] = {0, 0, 0};
-  if (lut->grid >= 2u && lut->clut) {
-    clut_sample(lut, stage, mid);
-  } else {
-    /* B-curve-only path: treat first three device channels as PCS. */
-    for (uint8_t i = 0; i < lut->output_chan && i < 3u; i++) {
-      mid[i] = (i < lut->input_chan) ? stage[i] : 0.0;
-    }
+  GCOL_Result r = run_stages(lut, tetrahedral, v);
+  if (r != GCOL_OK) {
+    return r;
   }
-
-  if (lut->m_curves) {
-    for (uint8_t i = 0; i < lut->output_chan && i < 3u; i++) {
-      double v = mid[i];
-      GCOL_Result r = gcol_icc_curve_decode(&lut->m_curves[i], v, &v);
-      if (r != GCOL_OK) {
-        return r;
-      }
-      mid[i] = v;
-    }
+  if (lut->pcs_lab) {
+    lab_encoded_to_xyz(lut, v, xyz);
   }
-
-  if (lut->has_matrix && lut->output_chan == 3u) {
-    double t[3];
-    t[0] = lut->e[0] * mid[0] + lut->e[1] * mid[1] + lut->e[2] * mid[2];
-    t[1] = lut->e[3] * mid[0] + lut->e[4] * mid[1] + lut->e[5] * mid[2];
-    t[2] = lut->e[6] * mid[0] + lut->e[7] * mid[1] + lut->e[8] * mid[2];
-    mid[0] = t[0];
-    mid[1] = t[1];
-    mid[2] = t[2];
-  }
-
-  if (lut->out_curves) {
-    for (uint8_t i = 0; i < lut->output_chan && i < 3u; i++) {
-      double v = clamp01(mid[i]);
-      GCOL_Result r = gcol_icc_curve_decode(&lut->out_curves[i], v, &v);
-      if (r != GCOL_OK) {
-        return r;
-      }
-      mid[i] = v;
-    }
-  }
-
-  if (lut->pcs_lab && lut->output_chan == 3u) {
-    lab_encoded_to_xyz(mid, xyz);
-  } else {
-    /* ICC XYZ PCS: 8-bit is code/128, 16-bit is u1Fixed15 (code/32768).
-     * Curve and CLUT samples are stored normalised to [0,1]; undo that.
-     * B-curve-only mAB (no CLUT) still speaks the 16-bit encoding — matching
-     * littleCMS 2.16 on the synthetic rgb_mab*.icc fixtures. */
-    const double scale = (lut->clut_precision == 1u) ? (255.0 / 128.0)
-                                                     : (65535.0 / 32768.0);
-    xyz[0] = mid[0] * scale;
-    xyz[1] = mid[1] * scale;
-    xyz[2] = mid[2] * scale;
-  }
-  if (lut->output_chan >= 1u && lut->output_chan < 3u) {
-    for (uint8_t i = lut->output_chan; i < 3u; i++) {
-      xyz[i] = 0.0;
+  else {
+    for (int i = 0; i < 3; i++) {
+      xyz[i] = v[i] * xyz_scale(lut);
     }
   }
   return GCOL_OK;
 }
 
 GCOL_Result gcol_icc_lut_apply_b2a(const gcol_icc_lut_t * lut,
-    const double xyz[3], double * device) {
+    const double xyz[3], bool tetrahedral, double * device) {
   if (!lut || !xyz || !device) {
     return GCOL_ERR_INVALID;
   }
   if (lut->input_chan < 3u) {
     return GCOL_ERR_UNSUPPORTED;
   }
-
-  /* Absolute XYZ → ICC PCS code in [0,1]. */
-  double stage[4];
+  double v[4] = {0.0, 0.0, 0.0, 0.0};
   if (lut->pcs_lab) {
-    xyz_to_lab_encoded(xyz, stage);
-  } else {
-    /* Same encoding as A2B: 8-bit /128, else u1Fixed15. No-CLUT B2A is 16-bit. */
-    const double scale = (lut->clut_precision == 1u) ? (255.0 / 128.0)
-                                                     : (65535.0 / 32768.0);
+    xyz_to_lab_encoded(lut, xyz, v);
+  }
+  else {
     for (int i = 0; i < 3; i++) {
-      stage[i] = clamp01(xyz[i] / scale);
+      v[i] = clamp01(xyz[i] / xyz_scale(lut));
     }
   }
-  for (uint8_t i = 3; i < lut->input_chan; i++) {
-    stage[i] = 0.0;
+  /* littleCMS, whose method this is, interpolates a PCSLAB input
+   * multilinearly. */
+  GCOL_Result r = run_stages(lut, tetrahedral && !lut->pcs_lab, v);
+  if (r != GCOL_OK) {
+    return r;
   }
-
-  for (uint8_t i = 0; i < lut->input_chan; i++) {
-    double v = stage[i];
-    if (lut->in_curves) {
-      GCOL_Result r = gcol_icc_curve_decode(&lut->in_curves[i], v, &v);
-      if (r != GCOL_OK) {
-        return r;
-      }
-    }
-    stage[i] = clamp01(v);
-  }
-
-  if (lut->has_matrix && lut->input_chan >= 3u) {
-    double t[3];
-    t[0] = lut->e[0] * stage[0] + lut->e[1] * stage[1] + lut->e[2] * stage[2];
-    t[1] = lut->e[3] * stage[0] + lut->e[4] * stage[1] + lut->e[5] * stage[2];
-    t[2] = lut->e[6] * stage[0] + lut->e[7] * stage[1] + lut->e[8] * stage[2];
-    stage[0] = t[0];
-    stage[1] = t[1];
-    stage[2] = t[2];
-  }
-
-  double mid[4] = {0, 0, 0, 0};
-  if (lut->grid >= 2u && lut->clut) {
-    clut_sample(lut, stage, mid);
-  } else {
-    for (uint8_t i = 0; i < lut->output_chan && i < 4u; i++) {
-      mid[i] = (i < lut->input_chan) ? stage[i] : 0.0;
-    }
-  }
-
-  if (lut->m_curves) {
-    for (uint8_t i = 0; i < lut->output_chan && i < 4u; i++) {
-      double v = mid[i];
-      GCOL_Result r = gcol_icc_curve_decode(&lut->m_curves[i], v, &v);
-      if (r != GCOL_OK) {
-        return r;
-      }
-      mid[i] = v;
-    }
-  }
-
   for (uint8_t i = 0; i < lut->output_chan; i++) {
-    double v = clamp01(mid[i]);
-    if (lut->out_curves) {
-      GCOL_Result r = gcol_icc_curve_decode(&lut->out_curves[i], v, &v);
-      if (r != GCOL_OK) {
-        return r;
-      }
-    }
-    device[i] = clamp01(v);
+    device[i] = clamp01(v[i]);
   }
   return GCOL_OK;
 }

@@ -18,6 +18,7 @@ there with `generate.py`). LUT/CMYK fixtures are produced here by
 | `rgb_lab_mft2.icc` | RGB Lab PCS AToB1 + BToA1 — Lab round trip |
 | `rgb_mab.icc` | RGB AToB1 lutAtoBType (v4) — mAB parse |
 | `rgb_mab_para.icc` | RGB AToB1 mAB with parametricCurveType A curves |
+| `rgb_full.icc` | RGB mAB and mBA with every element, unequal CLUT grid points |
 
 ## Oracles
 
@@ -30,7 +31,7 @@ the library; `make oracle-build` builds both images.
 **ArgyllCMS 3.3.0** — `make check-argyll`. Lookups go through `icclu`
 (handles the CMYK/RGB v2 LUT fixtures); the version banner comes from
 `xicclu`. Independence from littleCMS is structural — a separate CMM. ICC
-v4 (`rgb_mab*.icc`) is outside this pin: Debian's Argyll 3.3 refuses v4.
+v4 (`rgb_mab*.icc`, `rgb_full.icc`) is outside this pin: Debian's Argyll 3.3 refuses v4.
 
 **littleCMS 2.16** — `make check-lcms`. Lookups go through
 `lcms_icc_lookup` (built into the image against liblcms2). This is the pin

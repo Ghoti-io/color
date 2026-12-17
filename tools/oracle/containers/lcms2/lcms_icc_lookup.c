@@ -27,6 +27,7 @@
  *
  * Usage:
  *   lcms_icc_lookup <profile.icc> <v0> [v1 [v2 [v3]]]
+ *   lcms_icc_lookup -b <rgb-profile.icc> <X> <Y> <Z>    (PCS -> device)
  *
  * Device channels are in [0,1]. CMYK is scaled to littleCMS's 0..100 percent
  * ink internally. Prints one line: X Y Z.
@@ -34,10 +35,17 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <lcms2.h>
 
 int main(int argc, char ** argv) {
+  /* With -b first, the values are PCS XYZ and the answer is device. */
+  const int backwards = argc > 1 && strcmp(argv[1], "-b") == 0;
+  if (backwards) {
+    argc--;
+    argv++;
+  }
   if (argc < 3 || argc > 6) {
     fprintf(stderr,
         "usage: lcms_icc_lookup <profile.icc> <v0> [v1 [v2 [v3]]]\n");
@@ -75,6 +83,29 @@ int main(int argc, char ** argv) {
     cmsCloseProfile(out);
     cmsCloseProfile(in);
     return 1;
+  }
+
+  if (backwards) {
+    cmsHTRANSFORM back = cmsCreateTransform(out, TYPE_XYZ_DBL, in, in_fmt,
+        INTENT_RELATIVE_COLORIMETRIC, cmsFLAGS_NOOPTIMIZE);
+    if (!back || argc < 5) {
+      fprintf(stderr, "lcms_icc_lookup: no PCS->device transform\n");
+      cmsCloseProfile(out);
+      cmsCloseProfile(in);
+      return 1;
+    }
+    cmsCIEXYZ pcs = {strtod(argv[2], NULL), strtod(argv[3], NULL),
+        strtod(argv[4], NULL)};
+    double result[4] = {0, 0, 0, 0};
+    cmsDoTransform(back, &pcs, result, 1);
+    for (int i = 0; i < nchans; i++) {
+      printf("%.10f ", cs == cmsSigCmykData ? result[i] / 100.0 : result[i]);
+    }
+    printf("\n");
+    cmsDeleteTransform(back);
+    cmsCloseProfile(out);
+    cmsCloseProfile(in);
+    return 0;
   }
 
   if (argc - 2 < nchans) {

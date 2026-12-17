@@ -30,6 +30,11 @@
  *
  * Usage:
  *   gcol_icc_lookup <profile.icc> <v0> [v1 [v2 [v3]]]
+ *   gcol_icc_lookup -b <profile.icc> <X> <Y> <Z>    (PCS -> device)
+ *   gcol_icc_lookup -t ...    (tetrahedral CLUT interpolation forwards)
+ *
+ * Backwards is interpolated as littleCMS does it: over tetrahedra for a
+ * PCSXYZ table and multilinearly for a PCSLAB one.
  *
  * Prints one line: X Y Z
  */
@@ -100,6 +105,16 @@ static GCOL_Result matrix_device_to_xyz(const GCOL_ICC_Profile * p,
 }
 
 int main(int argc, char ** argv) {
+  const int tetrahedral = argc > 1 && strcmp(argv[1], "-t") == 0;
+  if (tetrahedral) {
+    argc--;
+    argv++;
+  }
+  const int backwards = argc > 1 && strcmp(argv[1], "-b") == 0;
+  if (backwards) {
+    argc--;
+    argv++;
+  }
   if (argc < 3 || argc > 6) {
     fprintf(stderr,
         "usage: gcol_icc_lookup <profile.icc> <v0> [v1 [v2 [v3]]]\n");
@@ -128,6 +143,23 @@ int main(int argc, char ** argv) {
     device[i] = strtod(argv[2 + i], NULL);
   }
 
+  if (backwards) {
+    const gcol_icc_lut_t * lut = gcol_icc_b2a(profile);
+    double out[4] = {0, 0, 0, 0};
+    if (!lut || nvals < 3 ||
+        gcol_icc_lut_apply_b2a(lut, device, true, out) != GCOL_OK) {
+      fprintf(stderr, "gcol_icc_lookup: no PCS->device answer\n");
+      gcol_icc_free(profile);
+      return 1;
+    }
+    for (unsigned i = 0; i < lut->output_chan; i++) {
+      printf("%.10f ", out[i]);
+    }
+    printf("\n");
+    gcol_icc_free(profile);
+    return 0;
+  }
+
   double xyz[3] = {0, 0, 0};
   GCOL_Result r;
   if (gcol_icc_has_lut(profile)) {
@@ -138,7 +170,7 @@ int main(int argc, char ** argv) {
       gcol_icc_free(profile);
       return 1;
     }
-    r = gcol_icc_lut_apply(lut, device, xyz);
+    r = gcol_icc_lut_apply(lut, device, tetrahedral, xyz);
   } else if (profile->has_rgb_matrix) {
     if (nvals < 3) {
       fprintf(stderr, "gcol_icc_lookup: need 3 RGB channels\n");
