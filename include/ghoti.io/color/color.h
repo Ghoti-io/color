@@ -183,15 +183,20 @@ typedef enum {
 } GCOL_Rendering_Intent;
 
 /**
- * @brief CMYK channel interpretation (only relevant when raster format is
- * CMYK). Raster pixels are stored as raw values; this describes how to
- * interpret them.
+ * @brief What a stored CMYK value means.
+ *
+ * It applies to every raster of ink channels at any depth (8, 12 or 16 bits),
+ * and to ink rasters whose channels have no stated meaning (TIFF InkSet 2),
+ * not to 8-bit CMYK alone; "full scale" is the largest value of the sample
+ * type.  Raster samples are stored as the file or API gave them.
  */
 typedef enum {
+  /** Nothing was stated.  A transform with a CMYK side refuses it. */
   GCOL_CMYK_POLARITY_UNKNOWN = 0,
-  /** 0 = full ink, 255 = no ink (Adobe / JPEG file convention). */
+  /** 0 is full ink and full scale is no ink (the Adobe JPEG convention). */
   GCOL_CMYK_POLARITY_INK,
-  /** 0 = no ink, 255 = full ink (reflection; e.g. many design-tool APIs). */
+  /** 0 is no ink and full scale is full ink: coverage, as in a TIFF
+   * separated image. */
   GCOL_CMYK_POLARITY_REFLECTION,
   GCOL_CMYK_POLARITY_COUNT
 } GCOL_CMYK_Polarity;
