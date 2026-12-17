@@ -21,204 +21,313 @@
 /**
  * @file
  *
- * Synthesize a minimal ICC profile from a stated color model.
+ * Build an ICC profile (ICC.1:2022 matrix/TRC or grayTRC) from a description.
  *
- * --- Internal algorithms and design ---
+ * --- Design ---
  *
- * Most of this library repeats color statements rather than making them: a
- * profile read from one file is written to the next one byte for byte, and a
- * gamut named by a BMP's endpoints comes back out as a PNG's cHRM.  A JPEG
- * breaks that pattern, because APP2 is the only place a JPEG can name a color
- * space at all.  There is no gAMA, no cHRM, no cICP.  A raster that arrived
- * from a calibrated BMP knowing its primaries and its gamma, but carrying no
- * profile, had nowhere to put either, and a save as JPEG silently dropped
- * both.  This file is the remedy, and it is deliberately the only place in
- * the library that manufactures a color statement.
+ * GCOL_OK means the bytes returned state what the description states.  What
+ * cannot be stated is an error, never an empty success or a nearby profile.
  *
- * What it builds is the smallest thing that is still a conforming profile: an
- * ICC v2.1 RGB display profile of the matrix/TRC kind, carrying the nine tags
- * ICC.1:2001-04 Table 16 requires of one - desc, cprt, wtpt, the three
- * colorants and the three tone curves.  Nothing else.  A matrix/TRC profile
- * is exactly as expressive as GCOL_Color_Info is: three primaries, a white
- * point and a curve, which is what the model states and no more.
+ * The version is the oldest that states the curves exactly.  Version 2.1 is
+ * read by everything and its curveType holds the identity, a u8Fixed8 gamma
+ * and a table: enough for linear, for a gamma that is a multiple of 1/256, for
+ * a sampled curve and for sRGB, which v2 profiles have always tabulated.  A
+ * parametric curve, any other gamma and BT.1886 need parametricCurveType, and
+ * PQ and HLG need the cicp tag to be named; those are written as version 4.4.
+ * GCOL_ICC_WRITE_V2 asks for 2.1 regardless, with the nearest curveType.
  *
- * Version 2.1 rather than 4: a v2 profile is read by everything, and the one
- * thing v4 would buy here is parametricCurveType, which states the sRGB curve
- * in closed form rather than as samples.  That is what makes littleCMS's own
- * sRGB profile 588 bytes against the 976 of the one built here; going after
- * those 388 bytes would mean emitting v4, which also wants a chromatic
- * adaptation tag, for an annotation most readers would rather have in the
- * older form.  A profile stating a single gamma needs no samples at all and
- * comes to 492 bytes either way.
+ * Colorants are the gamut's matrix adapted to the PCS white with Bradford
+ * (ICC.1 Annex E), for any gamut the maths accepts, and the adaptation is
+ * recorded in chad, so a reader recovers the native primaries and white.
  *
- * The colorants are the published D50-adapted values for each gamut, not
- * something computed here from xy chromaticities.  An ICC matrix profile
- * states its colorants already adapted to the PCS illuminant, so computing
- * them would mean implementing a Bradford adaptation to reproduce numbers
- * that are fixed and tabulated.  Reproducing them exactly matters: these are
- * the values in the profiles everyone else ships, so a consumer comparing our
- * profile to theirs finds the same primaries rather than a rounding of them.
- * The test for them reads the colorants back out of a profile this file
- * wrote and checks that they sum to the media white point, which is the
- * property that makes a set of matrix colorants well formed.  Checking the
- * digits against a copy of themselves would assert nothing.
- *
- * The gamut's native white point is not written.  An ICC matrix profile states
- * its colorants already adapted to the PCS illuminant, so the white point it
- * carries is D50 whatever the gamut's native white was - here D65 for both,
- * which is what the tabulated colorants are adapted from.  A gamut with some
- * other native white would need its own adapted colorants in the table above,
- * not a different value in the wtpt tag.
- *
- * Both halves of the model must be known.  Primaries without a transfer
- * function, or the reverse, cannot become a matrix/TRC profile without
- * inventing the missing half, and inventing it is precisely what this file is
- * not for.  A caller that states neither gets no profile, which is what it
- * got before this file existed.
+ * PQ and HLG are not curves a profile can name: the TRC is a 4096-entry table
+ * of the published function (for PQ, as a fraction of 10000 cd/m^2) and cicp
+ * states which function it is.
  */
+
+#include "icc_internal.h"
+
+#include "../math/matrix_internal.h"
+#include "../transfer/transfer_internal.h"
+
+#include <ghoti.io/color/cicp.h>
+#include <ghoti.io/color/math.h>
 
 #include <ghoti.io/math/basic.h>
 #include <ghoti.io/math/elementary.h>
-#include <math.h>
+#include <ghoti.io/security/md5.h>
+
+#include <float.h>
 #include <stdio.h>
 #include <string.h>
 
-#include <ghoti.io/color/macros.h>
+/** Sample points of the sRGB table.  Linear interpolation between 256 samples
+ * is within 0.78 of 65535 of the curve, the floor set by rounding the samples
+ * themselves. */
+#define GCOL_ICC_SRGB_POINTS 256u
+/** Sample points where a function is tabulated because no curve type names
+ * it. */
+#define GCOL_ICC_TABLE_POINTS 4096u
+/** The largest table this writes; the profile size field holds far more. */
+#define GCOL_ICC_MAX_TABLE ((size_t)1u << 24)
+#define GCOL_ICC_MAX_TAGS 14u
 
-#include <ghoti.io/color/allocator.h>
-#include <ghoti.io/color/color.h>
-#include <ghoti.io/color/icc.h>
+/** The PCS illuminant, D50, as the header encodes it. */
+static const uint32_t gcol_icc_d50_fixed[3] = {0xF6D6u, 0x10000u, 0xD32Du};
 
-static void * gcol_calloc(const GCOL_Allocator * allocator, size_t n, size_t sz) {
-  if (!allocator) {
-    allocator = gcol_allocator_default();
-  }
-  return allocator->calloc_fn(allocator->ctx, n, sz);
-}
-
-
-
-/** @{ @name ICC profile layout (ICC.1:2001-04 section 6). */
-#define GCOL_ICC_HEADER_SIZE 128u   ///< Fixed by the spec.
-#define GCOL_ICC_TAG_ENTRY_SIZE 12u ///< Signature, offset, size.
-#define GCOL_ICC_TAG_COUNT 9u       ///< Table 16's required set, and no more.
-/** Sample points in a tabulated tone curve.  Chosen by measurement: linear
- * interpolation between 256 samples of the sRGB curve is within 0.78 of 65535
- * of the true curve, which is the floor set by rounding the samples
- * themselves.  512 reaches 0.53 and 1024 reaches 0.51, so nothing past 256
- * buys accuracy a sixteen-bit sample could hold, and each doubling costs
- * another half kilobyte in every file. */
-#define GCOL_ICC_TRC_POINTS 256u
-/** @} */
-
-/** @{ @name The PCS illuminant, D50, as the spec's own encoding (section 6.1.6).
- * Fixed constants rather than a rounding of 0.9642/1.0/0.8249, so that the
- * bytes match every other profile's header. */
-#define GCOL_ICC_D50_X 0x0000F6D6L
-#define GCOL_ICC_D50_Y 0x00010000L
-#define GCOL_ICC_D50_Z 0x0000D32DL
-/** @} */
-
-/** A gamut this model can name, as an ICC profile would spell it: colorants
- * already adapted to D50, in the order red, green, blue, each X, Y, Z. */
+/** One tag's data while the profile is assembled. */
 typedef struct {
-  GCOL_Primaries primaries;
-  const char * name;
-  double xyz[9];
-} gcol_icc_gamut_t;
+  uint32_t sig;
+  unsigned char * data;
+  size_t size;
+} gcol_icc_tag_t;
 
-static const gcol_icc_gamut_t gcol_icc_known_gamuts[] = {
-    // IEC 61966-2.1 (sRGB): BT.709 primaries, D65 white, adapted to D50.
-    {GCOL_PRIMARIES_SRGB, "sRGB",
-        {0.43607, 0.22249, 0.01392, 0.38515, 0.71687, 0.09708, 0.14307,
-            0.06061, 0.71410}},
-    // Adobe RGB (1998): the same red and blue as sRGB, a wider green.
-    {GCOL_PRIMARIES_ADOBE_RGB, "Adobe RGB (1998)",
-        {0.60974, 0.31111, 0.01947, 0.20528, 0.62567, 0.06087, 0.14919,
-            0.06322, 0.74457}},
-};
+typedef struct {
+  const GCOL_Allocator * alloc;
+  gcol_icc_tag_t tag[GCOL_ICC_MAX_TAGS];
+  unsigned count;
+} gcol_icc_build_t;
 
-/** The gamut a model names, or NULL when this file has no colorants for it. */
-static const gcol_icc_gamut_t * gcol_icc_gamut_for(GCOL_Primaries primaries) {
-  for (size_t i = 0;
-      i < sizeof(gcol_icc_known_gamuts) / sizeof(gcol_icc_known_gamuts[0]);
-      i++) {
-    if (gcol_icc_known_gamuts[i].primaries == primaries) {
-      return &gcol_icc_known_gamuts[i];
-    }
-  }
-  return NULL;
-}
-
-/** @{ @name Big-endian writers.  ICC is big-endian throughout (section 5). */
-static void gcol_icc_put_u16(unsigned char * p, unsigned int v) {
+static void put_u16(unsigned char * p, unsigned int v) {
   p[0] = (unsigned char)((v >> 8) & 0xFFu);
   p[1] = (unsigned char)(v & 0xFFu);
 }
 
-static void gcol_icc_put_u32(unsigned char * p, uint32_t v) {
+static void put_u32(unsigned char * p, uint32_t v) {
   p[0] = (unsigned char)((v >> 24) & 0xFFu);
   p[1] = (unsigned char)((v >> 16) & 0xFFu);
   p[2] = (unsigned char)((v >> 8) & 0xFFu);
   p[3] = (unsigned char)(v & 0xFFu);
 }
 
-/** s15Fixed16Number: the value times 65536, rounded (section 5.3.8). */
-static void gcol_icc_put_s15f16(unsigned char * p, double v) {
-  double scaled = v * 65536.0;
-  long rounded = (long)(scaled < 0 ? scaled - 0.5 : scaled + 0.5);
-  gcol_icc_put_u32(p, (uint32_t)rounded);
+/** True when @p v is finite and inside s15Fixed16Number's range. */
+static bool fits_s15f16(double v) {
+  return v > -32768.0 && v < 32767.99999;
 }
 
-static void gcol_icc_put_sig(unsigned char * p, const char * sig) {
-  memcpy(p, sig, 4);
-}
-/** @} */
-
-/** Round up to the four-byte boundary every tag's data starts on. */
-static size_t gcol_icc_pad4(size_t n) {
-  return (n + 3u) & ~(size_t)3u;
+static int32_t to_s15f16(double v) {
+  const double scaled = v * 65536.0;
+  return (int32_t)(scaled < 0.0 ? scaled - 0.5 : scaled + 0.5);
 }
 
-/** Bytes a textDescriptionType holds for an n-byte string (with its NUL):
- * the ASCII form, then the empty Unicode and ScriptCode forms the type
- * carries whether or not anything fills them (ICC.1:2001-04 section 6.5.17). */
-static size_t gcol_icc_desc_size(size_t ascii_len) {
-  return 12u + ascii_len + 4u + 4u + 2u + 1u + 67u;
+static void put_s15f16(unsigned char * p, double v) {
+  put_u32(p, (uint32_t)to_s15f16(v));
 }
 
-/** Curve size for a tone curve of @p points samples; 0 points means the
- * identity, 1 means a single gamma value (section 6.5.5). */
-static size_t gcol_icc_curv_size(unsigned int points) {
-  return 12u + ((size_t)points * 2u);
+/** Add a zeroed tag of @p size bytes with its type signature, or NULL. */
+static unsigned char * add_tag(
+    gcol_icc_build_t * b, const char * sig, const char * type, size_t size) {
+  unsigned char * data =
+      (unsigned char *)b->alloc->calloc_fn(b->alloc->ctx, 1, size);
+  if (!data) {
+    return NULL;
+  }
+  memcpy(data, type, 4);
+  gcol_icc_tag_t * t = &b->tag[b->count++];
+  t->sig = GCOL_ICC_SIG(sig[0], sig[1], sig[2], sig[3]);
+  t->data = data;
+  t->size = size;
+  return data;
+}
+
+static GCOL_Result add_xyz(
+    gcol_icc_build_t * b, const char * sig, const double xyz[3]) {
+  unsigned char * p = add_tag(b, sig, "XYZ ", 20u);
+  if (!p) {
+    return GCOL_ERR_OOM;
+  }
+  for (int i = 0; i < 3; i++) {
+    put_s15f16(p + 8 + 4 * i, xyz[i]);
+  }
+  return GCOL_OK;
+}
+
+static GCOL_Result add_d50(gcol_icc_build_t * b, const char * sig) {
+  unsigned char * p = add_tag(b, sig, "XYZ ", 20u);
+  if (!p) {
+    return GCOL_ERR_OOM;
+  }
+  for (int i = 0; i < 3; i++) {
+    put_u32(p + 8 + 4 * i, gcol_icc_d50_fixed[i]);
+  }
+  return GCOL_OK;
+}
+
+/** A localised string: textDescription or text in v2, mluc in v4.  @p text is
+ * ASCII. */
+static GCOL_Result add_text(gcol_icc_build_t * b, const char * sig,
+    const char * text, bool v4, bool description) {
+  const size_t len = strlen(text);
+  if (v4) {
+    unsigned char * p = add_tag(b, sig, "mluc", 28u + 2u * len);
+    if (!p) {
+      return GCOL_ERR_OOM;
+    }
+    put_u32(p + 8, 1u);
+    put_u32(p + 12, 12u);
+    memcpy(p + 16, "enUS", 4);
+    put_u32(p + 20, (uint32_t)(2u * len));
+    put_u32(p + 24, 28u);
+    for (size_t i = 0; i < len; i++) {
+      put_u16(p + 28 + 2u * i, (unsigned char)text[i]);
+    }
+    return GCOL_OK;
+  }
+  if (description) {
+    /* textDescriptionType: the ASCII form, then the Unicode and ScriptCode
+     * forms, present and empty. */
+    unsigned char * p =
+        add_tag(b, sig, "desc", 12u + len + 1u + 4u + 4u + 2u + 1u + 67u);
+    if (!p) {
+      return GCOL_ERR_OOM;
+    }
+    put_u32(p + 8, (uint32_t)(len + 1u));
+    memcpy(p + 12, text, len + 1u);
+    return GCOL_OK;
+  }
+  unsigned char * p = add_tag(b, sig, "text", 8u + len + 1u);
+  if (!p) {
+    return GCOL_ERR_OOM;
+  }
+  memcpy(p + 8, text, len + 1u);
+  return GCOL_OK;
+}
+
+static GCOL_Result add_table(gcol_icc_build_t * b, const char * sig,
+    const GCOL_Curve * curve, size_t points) {
+  unsigned char * p = add_tag(b, sig, "curv", 12u + 2u * points);
+  if (!p) {
+    return GCOL_ERR_OOM;
+  }
+  put_u32(p + 8, (uint32_t)points);
+  for (size_t i = 0; i < points; i++) {
+    double v = gcol_curve_eval_decode(
+        curve, (double)i / (double)(points - 1u), false);
+    v = v > 1.0 ? 1.0 : (v > 0.0 ? v : 0.0);
+    put_u16(p + 12 + 2u * i, (unsigned int)(v * 65535.0 + 0.5));
+  }
+  return GCOL_OK;
+}
+
+static GCOL_Result add_para(gcol_icc_build_t * b, const char * sig,
+    unsigned function, const double * terms, unsigned count) {
+  for (unsigned i = 0; i < count; i++) {
+    if (!fits_s15f16(terms[i])) {
+      return GCOL_ERR_UNSUPPORTED;
+    }
+  }
+  /* A g or an a that rounds to zero is another curve altogether. */
+  if (to_s15f16(terms[0]) <= 0 ||
+      (function > 0u && terms[1] != 0.0 && to_s15f16(terms[1]) == 0)) {
+    return GCOL_ERR_UNSUPPORTED;
+  }
+  unsigned char * p = add_tag(b, sig, "para", 12u + 4u * (size_t)count);
+  if (!p) {
+    return GCOL_ERR_OOM;
+  }
+  put_u16(p + 8, function);
+  for (unsigned i = 0; i < count; i++) {
+    put_s15f16(p + 12 + 4u * i, terms[i]);
+  }
+  return GCOL_OK;
+}
+
+/** Whether v2's curveType states @p curve as it is. */
+static bool curve_is_v2_exact(const GCOL_Curve * c) {
+  switch (c->transfer) {
+  case GCOL_TRANSFER_LINEAR:
+  case GCOL_TRANSFER_SRGB:
+  case GCOL_TRANSFER_SAMPLED:
+    return true;
+  case GCOL_TRANSFER_GAMMA: {
+    const double q = c->gamma_value * 256.0;
+    return q >= 1.0 && q <= 65535.0 && q == gmath_floor(q);
+  }
+  default:
+    return false;
+  }
+}
+
+/** The TRC tag for one channel. */
+static GCOL_Result add_curve(gcol_icc_build_t * b, const char * sig,
+    const GCOL_Curve * c, bool v4) {
+  switch (c->transfer) {
+  case GCOL_TRANSFER_LINEAR: {
+    unsigned char * p = add_tag(b, sig, "curv", 12u);
+    return p ? GCOL_OK : GCOL_ERR_OOM;
+  }
+  case GCOL_TRANSFER_GAMMA: {
+    if (!v4 || curve_is_v2_exact(c)) {
+      const double q = gmath_floor(c->gamma_value * 256.0 + 0.5);
+      if (!(q >= 1.0 && q <= 65535.0)) {
+        return GCOL_ERR_UNSUPPORTED;
+      }
+      unsigned char * p = add_tag(b, sig, "curv", 14u);
+      if (!p) {
+        return GCOL_ERR_OOM;
+      }
+      put_u32(p + 8, 1u);
+      put_u16(p + 12, (unsigned int)q);
+      return GCOL_OK;
+    }
+    return add_para(b, sig, 0u, &c->gamma_value, 1u);
+  }
+  case GCOL_TRANSFER_SRGB:
+    return add_table(b, sig, c, GCOL_ICC_SRGB_POINTS);
+  case GCOL_TRANSFER_PARAMETRIC: {
+    if (!v4) {
+      return add_table(b, sig, c, GCOL_ICC_TABLE_POINTS);
+    }
+    const double * t = c->transfer_params;
+    if (t[5] == 0.0 && t[6] == 0.0) {
+      return add_para(b, sig, 3u, t, 5u);
+    }
+    return add_para(b, sig, 4u, t, 7u);
+  }
+  case GCOL_TRANSFER_BT1886: {
+    if (!v4) {
+      return add_table(b, sig, c, GCOL_ICC_TABLE_POINTS);
+    }
+    const double g = 2.4;
+    if (!(c->black_level > 0.0)) {
+      return add_para(b, sig, 0u, &g, 1u);
+    }
+    /* L/Lw = (A V + B)^2.4, function type 3 with nothing below d = 0. */
+    const double B = gmath_pow(c->black_level, 1.0 / g);
+    const double terms[5] = {g, 1.0 - B, B, 0.0, 0.0};
+    return add_para(b, sig, 3u, terms, 5u);
+  }
+  case GCOL_TRANSFER_PQ:
+  case GCOL_TRANSFER_HLG:
+    return add_table(b, sig, c, GCOL_ICC_TABLE_POINTS);
+  case GCOL_TRANSFER_SAMPLED: {
+    if (c->sample_count > GCOL_ICC_MAX_TABLE) {
+      return GCOL_ERR_LIMIT;
+    }
+    unsigned char * p = add_tag(b, sig, "curv", 12u + 2u * c->sample_count);
+    if (!p) {
+      return GCOL_ERR_OOM;
+    }
+    put_u32(p + 8, (uint32_t)c->sample_count);
+    for (size_t i = 0; i < c->sample_count; i++) {
+      put_u16(p + 12 + 2u * i, c->samples[i]);
+    }
+    return GCOL_OK;
+  }
+  default:
+    return GCOL_ERR_INVALID;
+  }
 }
 
 /**
  * Format a gamma value the way "%.4g" writes it in the C locale, whatever
- * LC_NUMERIC the calling application happens to have set.
- *
- * printf takes its decimal separator from LC_NUMERIC, and this string becomes
- * the profile's desc tag - which the writers embed as a PNG iCCP chunk and a
- * JPEG APP2 segment. Left alone, a host that has called setlocale(LC_ALL, "")
- * on a German system writes "gamma 2,2" into the file, and the bytes of a
- * saved document stop being a function of the document and the options. That
- * is the same rule the JPEG thumbnail bug broke, with an environment variable
- * as the caller state instead of a decode order.
- *
- * The separator is identified by elimination rather than by asking
- * localeconv(): everything %.4g can emit for a finite value is a digit, a
- * sign or an exponent marker, so whatever else appears is the separator. That
- * avoids reading the locale object at all, which matters because a caller is
- * free to call setlocale() on another thread. A multi-byte separator collapses
- * to the single '.' the C locale would have written.
- *
- * Every value that reaches here is finite and inside (0, 256), because
- * gcol_icc_write refuses the rest before describing anything. This used
- * to begin by returning early for a non-finite gamma, on the grounds that the
- * letters of "inf" and "nan" would be mistaken for separators - true, and
- * unreachable: that gate admits neither.
+ * LC_NUMERIC the calling application happens to have set: this string becomes
+ * the profile's description, and the bytes of a saved document must not be a
+ * function of the caller's locale.  Everything %.4g can emit for a finite
+ * value is a digit, a sign or an exponent marker, so whatever else appears is
+ * the separator; a multi-byte one collapses to a single '.'.
  */
-static void gcol_icc_format_gamma(char * buf, size_t size, double gamma) {
+static void format_gamma(char * buf, size_t size, double gamma) {
   (void)snprintf(buf, size, "%.4g", gamma);
   char * w = buf;
   const char * r = buf;
@@ -238,203 +347,383 @@ static void gcol_icc_format_gamma(char * buf, size_t size, double gamma) {
   *w = '\0';
 }
 
-/** Name the space in the way a human reading the profile would want it. */
-static void gcol_icc_describe(const gcol_icc_gamut_t * gamut,
+/** A name for the space, as someone reading the profile would want it. */
+static void describe(GCOL_Primaries named, bool gray,
     const GCOL_Color_Info * info, char * out, size_t out_size) {
-  if (info->transfer == GCOL_TRANSFER_SRGB &&
-      gamut->primaries == GCOL_PRIMARIES_SRGB) {
-    (void)snprintf(out, out_size, "sRGB");
+  static const char * const names[GCOL_PRIMARIES_COUNT] = {
+      "RGB", "sRGB", "Adobe RGB (1998)", "Display P3", "BT.2020", "ProPhoto"};
+  const char * space = gray ? "Gray" : names[named];
+  const char * curve = NULL;
+  switch (info->transfer) {
+  case GCOL_TRANSFER_SRGB:
+    curve = named == GCOL_PRIMARIES_SRGB && !gray ? NULL : "sRGB curve";
+    break;
+  case GCOL_TRANSFER_GAMMA: {
+    char g[32];
+    format_gamma(g, sizeof(g), info->gamma_value);
+    (void)snprintf(out, out_size, "%s, gamma %s", space, g);
     return;
   }
-  if (info->transfer == GCOL_TRANSFER_GAMMA) {
-    char gamma_text[32];
-    gcol_icc_format_gamma(gamma_text, sizeof(gamma_text), info->gamma_value);
-    (void)snprintf(out, out_size, "%s, gamma %s", gamut->name, gamma_text);
-    return;
+  case GCOL_TRANSFER_LINEAR:
+    curve = "linear";
+    break;
+  case GCOL_TRANSFER_PARAMETRIC:
+    curve = "parametric curve";
+    break;
+  case GCOL_TRANSFER_BT1886:
+    curve = "BT.1886";
+    break;
+  case GCOL_TRANSFER_PQ:
+    curve = "PQ";
+    break;
+  case GCOL_TRANSFER_HLG:
+    curve = "HLG";
+    break;
+  case GCOL_TRANSFER_SAMPLED:
+    curve = "sampled curve";
+    break;
+  case GCOL_TRANSFER_PER_CHANNEL:
+    curve = "per-channel curves";
+    break;
+  default:
+    break;
   }
-  if (info->transfer == GCOL_TRANSFER_LINEAR) {
-    (void)snprintf(out, out_size, "%s, linear", gamut->name);
-    return;
+  if (curve) {
+    (void)snprintf(out, out_size, "%s, %s", space, curve);
   }
-  (void)snprintf(out, out_size, "%s", gamut->name);
+  else {
+    (void)snprintf(out, out_size, "%s", space);
+  }
 }
 
-/** Write the tone curve the model asks for, and say how many bytes it took. */
-static size_t gcol_icc_write_trc(
-    unsigned char * p, const GCOL_Color_Info * info) {
-  gcol_icc_put_sig(p, "curv");
-  gcol_icc_put_u32(p + 4, 0);
-  if (info->transfer == GCOL_TRANSFER_LINEAR) {
-    // Zero sample points is the identity, which is what linear means.
-    gcol_icc_put_u32(p + 8, 0);
-    return gcol_icc_curv_size(0);
+/** The H.273 TransferCharacteristics a profile names beside its table, or 0
+ * where the TRC states the curve itself. */
+static unsigned cicp_transfer(const GCOL_Curve * c) {
+  if (c->transfer == GCOL_TRANSFER_PQ) {
+    return 16u;
   }
-  if (info->transfer == GCOL_TRANSFER_GAMMA) {
-    // One sample point is a u8Fixed8Number gamma exponent.
-    // gcol_icc_write has already refused anything outside (0, 256), so
-    // q cannot be negative and there is no low clamp here. It can still be
-    // 65536: 255.999 * 256 + 0.5 rounds past what sixteen bits hold, and that
-    // is what the one remaining clamp is for.
-    double g = info->gamma_value * 256.0;
-    long q = (long)(g + 0.5);
-    if (q > 0xFFFF) {
-      q = 0xFFFF;
-    }
-    gcol_icc_put_u32(p + 8, 1);
-    gcol_icc_put_u16(p + 12, (unsigned int)q);
-    return gcol_icc_curv_size(1);
+  if (c->transfer == GCOL_TRANSFER_HLG) {
+    return 18u;
   }
-  // sRGB: tabulate the piecewise curve of IEC 61966-2.1, which no v2 curve
-  // type can state in closed form.
-  gcol_icc_put_u32(p + 8, GCOL_ICC_TRC_POINTS);
-  for (unsigned int i = 0; i < GCOL_ICC_TRC_POINTS; i++) {
-    double x = (double)i / (double)(GCOL_ICC_TRC_POINTS - 1u);
-    double linear = x <= 0.04045 ? x / 12.92 : gmath_pow((x + 0.055) / 1.055, 2.4);
-    double scaled = (linear * 65535.0) + 0.5;
-    if (scaled < 0.0) {
-      scaled = 0.0;
+  if (c->transfer == GCOL_TRANSFER_PARAMETRIC) {
+    GCOL_Color_Info bt709;
+    gcol_color_info_default(&bt709);
+    (void)gcol_cicp_to_color_info(2u, 1u, &bt709);
+    for (int i = 0; i < GCOL_TRANSFER_PARAM_COUNT; i++) {
+      if (gmath_fabs(c->transfer_params[i] - bt709.transfer_params[i]) >
+          1.0 / 65536.0) {
+        return 0u;
+      }
     }
-    if (scaled > 65535.0) {
-      scaled = 65535.0;
-    }
-    gcol_icc_put_u16(p + 12 + ((size_t)i * 2u), (unsigned int)scaled);
+    return 1u;
   }
-  return gcol_icc_curv_size(GCOL_ICC_TRC_POINTS);
+  return 0u;
 }
 
-GCOL_API GCOL_Result gcol_icc_write(const GCOL_Allocator * alloc,
-    const GCOL_Color_Info * info, void ** out_bytes, size_t * out_size) {
-  if (!out_bytes || !out_size) {
-    return GCOL_ERR_INTERNAL;
+static unsigned cicp_primaries(GCOL_Primaries named) {
+  switch (named) {
+  case GCOL_PRIMARIES_SRGB:
+    return 1u;
+  case GCOL_PRIMARIES_BT2020:
+    return 9u;
+  case GCOL_PRIMARIES_DISPLAY_P3:
+    return 12u;
+  default:
+    return 2u; /* Unspecified: the colorants say. */
   }
-  *out_bytes = NULL;
-  *out_size = 0;
-  if (!info) {
-    return GCOL_OK;
-  }
-  // The gamut is identified from its coordinates, then looked up here for
-  // its D50-adapted colorants.  Those two tables are not duplicates: this one
-  // holds published XYZ values that cannot be derived from xy without a
-  // Bradford adaptation (see the note at the top), so it names fewer spaces
-  // than gcol_gamut_identify() can.  A space it does not name gets no
-  // profile, which is the honest answer - a matrix profile with the wrong
-  // colorants is worse than none.
-  const gcol_icc_gamut_t * gamut = gcol_icc_gamut_for(
-      gcol_gamut_identify(&info->gamut, GCOL_GAMUT_TOLERANCE_DEFAULT));
-  if (!gamut || info->transfer == GCOL_TRANSFER_UNKNOWN) {
-    // Half a color model cannot be written without inventing the other half.
-    return GCOL_OK;
-  }
-  if (info->transfer == GCOL_TRANSFER_GAMMA &&
-      !(info->gamma_value > 0.0 && info->gamma_value < 256.0)) {
-    // A gamma the curve type cannot hold says nothing worth writing. The
-    // comparison is written so that a NaN fails it: GCOL_Color_Info carries a
-    // double nothing polices, and infinity and NaN arrive here as readily as
-    // 300 does.
-    //
-    // This is also the only place that bound is enforced. Two guards
-    // downstream used to repeat it and could not be reached - see
-    // gcol_icc_format_gamma and the exponent clamp in gcol_icc_write_trc - so
-    // widening this test widens what they must cope with.
-    return GCOL_OK;
+}
+
+/** Lay the tags out after the table, sharing identical data. */
+static GCOL_Result assemble(const gcol_icc_build_t * b, bool v4, bool gray,
+    uint32_t intent, uint32_t header_flags, unsigned char ** out,
+    size_t * out_size) {
+  size_t offset[GCOL_ICC_MAX_TAGS];
+  size_t total = GCOL_ICC_HEADER_SIZE + 4u +
+      (size_t)b->count * GCOL_ICC_TAG_ENTRY_SIZE;
+  for (unsigned i = 0; i < b->count; i++) {
+    unsigned same = i;
+    for (unsigned j = 0; j < i; j++) {
+      if (b->tag[j].size == b->tag[i].size &&
+          memcmp(b->tag[j].data, b->tag[i].data, b->tag[i].size) == 0) {
+        same = j;
+        break;
+      }
+    }
+    if (same != i) {
+      offset[i] = offset[same];
+      continue;
+    }
+    offset[i] = total;
+    total += (b->tag[i].size + 3u) & ~(size_t)3u;
   }
 
-  char desc_text[96];
-  gcol_icc_describe(gamut, info, desc_text, sizeof(desc_text));
-  static const char copyright[] = "No copyright, use freely.";
-
-  size_t desc_ascii = strlen(desc_text) + 1u;
-  size_t desc_size = gcol_icc_desc_size(desc_ascii);
-  size_t cprt_size = 8u + sizeof(copyright);
-  unsigned int trc_points = info->transfer == GCOL_TRANSFER_LINEAR ? 0u
-      : info->transfer == GCOL_TRANSFER_GAMMA                      ? 1u
-                                                                   : GCOL_ICC_TRC_POINTS;
-  size_t trc_size = gcol_icc_curv_size(trc_points);
-
-  size_t off_desc = GCOL_ICC_HEADER_SIZE + 4u +
-      (GCOL_ICC_TAG_COUNT * GCOL_ICC_TAG_ENTRY_SIZE);
-  size_t off_cprt = off_desc + gcol_icc_pad4(desc_size);
-  size_t off_wtpt = off_cprt + gcol_icc_pad4(cprt_size);
-  size_t off_r = off_wtpt + 20u;
-  size_t off_g = off_r + 20u;
-  size_t off_b = off_g + 20u;
-  size_t off_trc = off_b + 20u;
-  size_t total = off_trc + gcol_icc_pad4(trc_size);
-
-  unsigned char * buf = (unsigned char *)gcol_calloc(alloc, 1, total);
+  unsigned char * buf =
+      (unsigned char *)b->alloc->calloc_fn(b->alloc->ctx, 1, total);
   if (!buf) {
     return GCOL_ERR_OOM;
   }
-
-  // Header (section 6.1).  Everything not set here is zero, which is what the
-  // spec asks for in the fields a profile like this does not use.
-  gcol_icc_put_u32(buf, (uint32_t)total);
-  gcol_icc_put_u32(buf + 8, 0x02100000u); // Version 2.1.
-  gcol_icc_put_sig(buf + 12, "mntr");     // Display device.
-  gcol_icc_put_sig(buf + 16, "RGB ");
-  gcol_icc_put_sig(buf + 20, "XYZ "); // The PCS a matrix/TRC profile targets.
-  gcol_icc_put_sig(buf + 36, "acsp");
-  // ICC names four intents and nothing else.  This does not trust the field
-  // to hold one of them: what goes into a file is the writer's responsibility,
-  // and a number no reader can interpret is worse than the default.  The cast
-  // makes a negative value fail the same bound as a too-large one.  Perceptual
-  // is the enum's zero and the sensible reading of "unstated".
-  uint32_t intent = (uint32_t)info->intent;
-  if (intent >= (uint32_t)GCOL_INTENT_COUNT) {
-    intent = (uint32_t)GCOL_INTENT_PERCEPTUAL;
+  /* Header (ICC.1 7.2).  Fields not set here are zero. */
+  put_u32(buf, (uint32_t)total);
+  put_u32(buf + 8, v4 ? 0x04400000u : 0x02100000u);
+  memcpy(buf + 12, "mntr", 4);
+  memcpy(buf + 16, gray ? "GRAY" : "RGB ", 4);
+  memcpy(buf + 20, "XYZ ", 4);
+  memcpy(buf + 36, "acsp", 4);
+  put_u32(buf + 64, intent);
+  for (int i = 0; i < 3; i++) {
+    put_u32(buf + 68 + 4 * i, gcol_icc_d50_fixed[i]);
   }
-  gcol_icc_put_u32(buf + 64, intent);
-  gcol_icc_put_u32(buf + 68, (uint32_t)GCOL_ICC_D50_X);
-  gcol_icc_put_u32(buf + 72, (uint32_t)GCOL_ICC_D50_Y);
-  gcol_icc_put_u32(buf + 76, (uint32_t)GCOL_ICC_D50_Z);
 
-  // Tag table (section 6.3).  The three tone curves share one block of data,
-  // which the spec allows and which keeps a sampled sRGB curve from being
-  // stored three times.
-  static const char * const tag_sig[GCOL_ICC_TAG_COUNT] = {
-      "desc", "cprt", "wtpt", "rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC"};
-  const size_t tag_off[GCOL_ICC_TAG_COUNT] = {off_desc, off_cprt, off_wtpt,
-      off_r, off_g, off_b, off_trc, off_trc, off_trc};
-  const size_t tag_len[GCOL_ICC_TAG_COUNT] = {
-      desc_size, cprt_size, 20u, 20u, 20u, 20u, trc_size, trc_size, trc_size};
-  gcol_icc_put_u32(buf + GCOL_ICC_HEADER_SIZE, GCOL_ICC_TAG_COUNT);
-  for (unsigned int i = 0; i < GCOL_ICC_TAG_COUNT; i++) {
+  put_u32(buf + GCOL_ICC_HEADER_SIZE, b->count);
+  for (unsigned i = 0; i < b->count; i++) {
     unsigned char * e = buf + GCOL_ICC_HEADER_SIZE + 4u +
-        ((size_t)i * GCOL_ICC_TAG_ENTRY_SIZE);
-    gcol_icc_put_sig(e, tag_sig[i]);
-    gcol_icc_put_u32(e + 4, (uint32_t)tag_off[i]);
-    gcol_icc_put_u32(e + 8, (uint32_t)tag_len[i]);
+        (size_t)i * GCOL_ICC_TAG_ENTRY_SIZE;
+    put_u32(e, b->tag[i].sig);
+    put_u32(e + 4, (uint32_t)offset[i]);
+    put_u32(e + 8, (uint32_t)b->tag[i].size);
+    memcpy(buf + offset[i], b->tag[i].data, b->tag[i].size);
   }
 
-  // desc: the ASCII form filled in, the Unicode and Macintosh forms present
-  // but empty, which is how the type is built whether or not they are used.
-  gcol_icc_put_sig(buf + off_desc, "desc");
-  gcol_icc_put_u32(buf + off_desc + 8, (uint32_t)desc_ascii);
-  memcpy(buf + off_desc + 12, desc_text, desc_ascii);
+  if (v4) {
+    /* The profile ID, computed with the flags, intent and ID fields zero. */
+    unsigned char id[16];
+    unsigned char intent_bytes[4];
+    memcpy(intent_bytes, buf + 64, 4);
+    memset(buf + 64, 0, 4);
+    if (gsec_md5(buf, total, id) != GSEC_OK) {
+      b->alloc->free_fn(b->alloc->ctx, buf);
+      return GCOL_ERR_INTERNAL;
+    }
+    memcpy(buf + 64, intent_bytes, 4);
+    memcpy(buf + 84, id, 16);
+  }
+  put_u32(buf + 44, header_flags);
+  *out = buf;
+  *out_size = total;
+  return GCOL_OK;
+}
 
-  gcol_icc_put_sig(buf + off_cprt, "text");
-  memcpy(buf + off_cprt + 8, copyright, sizeof(copyright));
+/** Everything the tags are made from, checked. */
+typedef struct {
+  GCOL_Curve curve[3];
+  unsigned channels;
+  GCOL_Primaries named;
+  double chad[9];
+  double colorant[9]; /**< Row-major RGB to PCS XYZ. */
+  double luminance;   /**< 0 when the profile states none. */
+} gcol_icc_plan_t;
 
-  gcol_icc_put_sig(buf + off_wtpt, "XYZ ");
-  gcol_icc_put_u32(buf + off_wtpt + 8, (uint32_t)GCOL_ICC_D50_X);
-  gcol_icc_put_u32(buf + off_wtpt + 12, (uint32_t)GCOL_ICC_D50_Y);
-  gcol_icc_put_u32(buf + off_wtpt + 16, (uint32_t)GCOL_ICC_D50_Z);
-
-  const size_t colorant_off[3] = {off_r, off_g, off_b};
-  for (unsigned int c = 0; c < 3; c++) {
-    unsigned char * p = buf + colorant_off[c];
-    gcol_icc_put_sig(p, "XYZ ");
-    for (unsigned int axis = 0; axis < 3; axis++) {
-      gcol_icc_put_s15f16(p + 8 + ((size_t)axis * 4u),
-          gamut->xyz[((size_t)c * 3u) + axis]);
+static GCOL_Result plan_profile(
+    const GCOL_Color_Info * info, bool gray, gcol_icc_plan_t * plan) {
+  if ((unsigned)info->intent >= (unsigned)GCOL_INTENT_COUNT ||
+      (unsigned)info->reference >= (unsigned)GCOL_REFERENCE_COUNT ||
+      (unsigned)info->sample_scale >= (unsigned)GCOL_SAMPLE_SCALE_COUNT ||
+      (unsigned)info->transfer >= (unsigned)GCOL_TRANSFER_COUNT ||
+      !(info->white_luminance >= 0.0) || !(info->black_luminance >= 0.0)) {
+    return GCOL_ERR_INVALID;
+  }
+  if (info->transfer == GCOL_TRANSFER_UNKNOWN ||
+      (gray && info->transfer == GCOL_TRANSFER_PER_CHANNEL)) {
+    return GCOL_ERR_INVALID;
+  }
+  plan->channels = gray ? 1u : 3u;
+  for (unsigned i = 0; i < plan->channels; i++) {
+    GCOL_Result r = gcol_color_info_curve(info, i, &plan->curve[i]);
+    if (r != GCOL_OK) {
+      return GCOL_ERR_INVALID;
     }
   }
 
-  (void)gcol_icc_write_trc(buf + off_trc, info);
+  /* The white and primaries.  Named primaries stated without a white carry
+   * their space's white, which is what the name means. */
+  GCOL_Gamut g = info->gamut;
+  plan->named = GCOL_PRIMARIES_UNKNOWN;
+  if (!gray) {
+    if (!info->primaries_stated) {
+      return GCOL_ERR_INVALID;
+    }
+    if (!info->white_stated) {
+      memset(&g.white, 0, sizeof(g.white));
+    }
+    plan->named = gcol_gamut_identify(&g, GCOL_GAMUT_TOLERANCE_DEFAULT);
+    if (!info->white_stated) {
+      GCOL_Gamut named;
+      if (!gcol_gamut_named(plan->named, &named)) {
+        return GCOL_ERR_INVALID;
+      }
+      g.white = named.white;
+    }
+  }
+  else if (!info->white_stated) {
+    return GCOL_ERR_INVALID;
+  }
+  if (g.white.y == 0.0 || !(gmath_fabs(g.white.x) <= DBL_MAX) ||
+      !(gmath_fabs(g.white.y) <= DBL_MAX)) {
+    return GCOL_ERR_INVALID;
+  }
 
-  *out_bytes = buf;
-  *out_size = total;
+  const double sum = 0.9642 + 1.0 + 0.8249;
+  const GCOL_Chromaticity d50 = {0.9642 / sum, 1.0 / sum};
+  GCOL_Result r =
+      gcol_chromatic_adapt(g.white, d50, GCOL_CAT_BRADFORD, plan->chad);
+  if (r != GCOL_OK) {
+    return r;
+  }
+  for (int i = 0; i < 9; i++) {
+    if (!fits_s15f16(plan->chad[i])) {
+      return GCOL_ERR_UNSUPPORTED;
+    }
+  }
+  if (!gray) {
+    double native[9];
+    r = gcol_gamut_to_xyz(&g, native);
+    if (r != GCOL_OK) {
+      return r;
+    }
+    gcol_mat3_mul(plan->chad, native, plan->colorant);
+    for (int i = 0; i < 9; i++) {
+      if (!fits_s15f16(plan->colorant[i])) {
+        return GCOL_ERR_UNSUPPORTED;
+      }
+    }
+  }
+
+  plan->luminance = info->white_luminance;
+  if (!(plan->luminance > 0.0) && plan->curve[0].transfer == GCOL_TRANSFER_PQ) {
+    plan->luminance = 10000.0;
+  }
+  if (plan->luminance > 0.0 && !fits_s15f16(plan->luminance)) {
+    return GCOL_ERR_UNSUPPORTED;
+  }
   return GCOL_OK;
+}
+
+static GCOL_Result add_tags(gcol_icc_build_t * b,
+    const GCOL_Color_Info * info, const gcol_icc_plan_t * plan, bool v4) {
+  const bool gray = plan->channels == 1u;
+  char desc[96];
+  describe(plan->named, gray, info, desc, sizeof(desc));
+  GCOL_Result r = add_text(b, "desc", desc, v4, true);
+  if (r == GCOL_OK) {
+    r = add_text(b, "cprt", "No copyright, use freely.", v4, false);
+  }
+  if (r == GCOL_OK) {
+    r = add_d50(b, "wtpt");
+  }
+  if (r != GCOL_OK) {
+    return r;
+  }
+
+  /* chad, unless the white already is the PCS white. */
+  bool adapts = false;
+  for (int i = 0; i < 9; i++) {
+    if (to_s15f16(plan->chad[i]) != (i % 4 == 0 ? 65536 : 0)) {
+      adapts = true;
+    }
+  }
+  if (adapts) {
+    unsigned char * p = add_tag(b, "chad", "sf32", 8u + 36u);
+    if (!p) {
+      return GCOL_ERR_OOM;
+    }
+    for (int i = 0; i < 9; i++) {
+      put_s15f16(p + 8 + 4 * i, plan->chad[i]);
+    }
+  }
+
+  if (gray) {
+    r = add_curve(b, "kTRC", &plan->curve[0], v4);
+  }
+  else {
+    static const char * const xyz_sig[3] = {"rXYZ", "gXYZ", "bXYZ"};
+    static const char * const trc_sig[3] = {"rTRC", "gTRC", "bTRC"};
+    for (int c = 0; c < 3 && r == GCOL_OK; c++) {
+      const double column[3] = {
+          plan->colorant[c], plan->colorant[3 + c], plan->colorant[6 + c]};
+      r = add_xyz(b, xyz_sig[c], column);
+    }
+    for (int c = 0; c < 3 && r == GCOL_OK; c++) {
+      r = add_curve(b, trc_sig[c], &plan->curve[c], v4);
+    }
+  }
+  if (r == GCOL_OK && plan->luminance > 0.0) {
+    const double lumi[3] = {0.0, plan->luminance, 0.0};
+    r = add_xyz(b, "lumi", lumi);
+  }
+  if (r == GCOL_OK && v4 && !gray &&
+      gcol_curve_equal(&plan->curve[0], &plan->curve[1]) &&
+      gcol_curve_equal(&plan->curve[0], &plan->curve[2])) {
+    const unsigned transfer = cicp_transfer(&plan->curve[0]);
+    if (transfer) {
+      unsigned char * p = add_tag(b, "cicp", "cicp", 12u);
+      if (!p) {
+        return GCOL_ERR_OOM;
+      }
+      p[8] = (unsigned char)cicp_primaries(plan->named);
+      p[9] = (unsigned char)transfer;
+      p[10] = 0u; /* RGB: no matrix. */
+      p[11] = 1u; /* Full range. */
+    }
+  }
+  return r;
+}
+
+GCOL_API GCOL_Result gcol_icc_write(const GCOL_Allocator * alloc,
+    const GCOL_Color_Info * info, uint32_t flags, void ** out_bytes,
+    size_t * out_size) {
+  if (out_bytes) {
+    *out_bytes = NULL;
+  }
+  if (out_size) {
+    *out_size = 0;
+  }
+  const uint32_t known =
+      GCOL_ICC_WRITE_EMBEDDED | GCOL_ICC_WRITE_V2 | GCOL_ICC_WRITE_GRAY;
+  if (!out_bytes || !out_size || !info || (flags & ~known) != 0u) {
+    return GCOL_ERR_INVALID;
+  }
+  if (!alloc) {
+    alloc = gcol_allocator_default();
+  }
+  const bool gray = (flags & GCOL_ICC_WRITE_GRAY) != 0u;
+  gcol_icc_plan_t plan;
+  memset(&plan, 0, sizeof(plan));
+  GCOL_Result r = plan_profile(info, gray, &plan);
+  if (r != GCOL_OK) {
+    return r;
+  }
+
+  bool v4 = false;
+  for (unsigned i = 0; i < plan.channels; i++) {
+    const GCOL_Curve * c = &plan.curve[i];
+    if (!curve_is_v2_exact(c) &&
+        /* A table is all v4 could add for PQ or HLG without cicp, which is
+         * for RGB alone. */
+        !(gray && (c->transfer == GCOL_TRANSFER_PQ ||
+                      c->transfer == GCOL_TRANSFER_HLG))) {
+      v4 = true;
+    }
+  }
+  if (flags & GCOL_ICC_WRITE_V2) {
+    v4 = false;
+  }
+
+  gcol_icc_build_t b;
+  memset(&b, 0, sizeof(b));
+  b.alloc = alloc;
+  r = add_tags(&b, info, &plan, v4);
+  if (r == GCOL_OK) {
+    unsigned char * bytes = NULL;
+    r = assemble(&b, v4, gray, (uint32_t)info->intent,
+        (flags & GCOL_ICC_WRITE_EMBEDDED) ? 1u : 0u, &bytes, out_size);
+    if (r == GCOL_OK) {
+      *out_bytes = bytes;
+    }
+  }
+  for (unsigned i = 0; i < b.count; i++) {
+    alloc->free_fn(alloc->ctx, b.tag[i].data);
+  }
+  return r;
 }
 
 GCOL_API void gcol_icc_bytes_free(const GCOL_Allocator * alloc, void * bytes) {

@@ -62,6 +62,12 @@ typedef struct gcol_icc_lut_s gcol_icc_lut_t;
 #define GCOL_ICC_SIG_CURV GCOL_ICC_SIG('c', 'u', 'r', 'v')
 #define GCOL_ICC_SIG_XYZ_TYPE GCOL_ICC_SIG('X', 'Y', 'Z', ' ')
 #define GCOL_ICC_SIG_DESC_TYPE GCOL_ICC_SIG('d', 'e', 's', 'c')
+#define GCOL_ICC_SIG_PARA GCOL_ICC_SIG('p', 'a', 'r', 'a')
+#define GCOL_ICC_SIG_MLUC GCOL_ICC_SIG('m', 'l', 'u', 'c')
+#define GCOL_ICC_SIG_CHAD GCOL_ICC_SIG('c', 'h', 'a', 'd')
+#define GCOL_ICC_SIG_SF32 GCOL_ICC_SIG('s', 'f', '3', '2')
+#define GCOL_ICC_SIG_LUMI GCOL_ICC_SIG('l', 'u', 'm', 'i')
+#define GCOL_ICC_SIG_CICP GCOL_ICC_SIG('c', 'i', 'c', 'p')
 #define GCOL_ICC_SIG_A2B0 GCOL_ICC_SIG('A', '2', 'B', '0')
 #define GCOL_ICC_SIG_A2B1 GCOL_ICC_SIG('A', '2', 'B', '1')
 #define GCOL_ICC_SIG_A2B2 GCOL_ICC_SIG('A', '2', 'B', '2')
@@ -124,6 +130,11 @@ struct GCOL_ICC_Profile {
   bool has_bkpt;
   double bkpt[3];
   unsigned char profile_id[16];
+  bool has_chad;
+  double chad[9];   ///< chromaticAdaptationTag, row-major.
+  double luminance; ///< lumi's Y in cd/m^2; 0 when absent.
+  bool has_cicp;
+  uint8_t cicp[4]; ///< Primaries, transfer, matrix, full range.
 };
 
 /** True when @p profile carries any device→PCS LUT. */
@@ -165,9 +176,15 @@ void gcol_icc_limits_resolve(const GCOL_Limits * in, GCOL_Limits * out);
 void gcol_icc_curve_clear(gcol_icc_curve_t * c, const GCOL_Allocator * alloc);
 GCOL_Result gcol_icc_curve_decode(
     const gcol_icc_curve_t * c, double encoded, double * linear);
-GCOL_Result gcol_icc_curve_encode(
-    const gcol_icc_curve_t * c, double linear, double * encoded);
-GCOL_Result gcol_icc_curve_to_transfer(
-    const gcol_icc_curve_t * c, GCOL_Color_Info * info);
+/** The same curve in the public terms.  A table is borrowed from @p c. */
+GCOL_Result gcol_icc_curve_describe(
+    const gcol_icc_curve_t * c, GCOL_Curve * out);
+/**
+ * Read one curveType or parametricCurveType from the @p avail bytes at @p p;
+ * @p consumed receives its length, padded to four where there is room.
+ */
+GCOL_Result gcol_icc_read_curve(const GCOL_Allocator * alloc,
+    const GCOL_Limits * lim, const unsigned char * p, size_t avail,
+    gcol_icc_curve_t * out, size_t * consumed);
 
 #endif /* GHOTI_IO_GCOL_ICC_INTERNAL_H */

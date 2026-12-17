@@ -42,7 +42,6 @@
 #define GCOL_ICC_SIG_MAB GCOL_ICC_SIG('m', 'A', 'B', ' ')
 #define GCOL_ICC_SIG_MBA GCOL_ICC_SIG('m', 'B', 'A', ' ')
 #define GCOL_ICC_SIG_CURV_TYPE GCOL_ICC_SIG('c', 'u', 'r', 'v')
-#define GCOL_ICC_SIG_PARA GCOL_ICC_SIG('p', 'a', 'r', 'a')
 
 static void * gcol_alloc(const GCOL_Allocator * a, size_t n, size_t sz) {
   return a->calloc_fn(a->ctx, n, sz);
@@ -87,7 +86,7 @@ void gcol_icc_lut_clear(gcol_icc_lut_t * lut, const GCOL_Allocator * alloc) {
   lut->e[0] = lut->e[4] = lut->e[8] = 1.0;
 }
 
-static GCOL_Result read_curv_bytes(const GCOL_Allocator * alloc,
+GCOL_Result gcol_icc_read_curve(const GCOL_Allocator * alloc,
     const GCOL_Limits * lim, const unsigned char * p, size_t avail,
     gcol_icc_curve_t * out, size_t * consumed) {
   if (avail < 12u) {
@@ -98,6 +97,9 @@ static GCOL_Result read_curv_bytes(const GCOL_Allocator * alloc,
     uint32_t count = gcol_icc_read_u32(p + 8);
     if ((size_t)count > lim->curve_samples) {
       return GCOL_ERR_LIMIT;
+    }
+    if (count > 1u && (size_t)count > (avail - 12u) / 2u) {
+      return GCOL_ERR_CORRUPT;
     }
     size_t need = (count == 1u) ? 14u : (12u + (size_t)count * 2u);
     if (need > avail) {
@@ -350,7 +352,7 @@ static GCOL_Result read_curve_set(const GCOL_Allocator * alloc,
   size_t pos = offset;
   for (uint8_t i = 0; i < n; i++) {
     size_t consumed = 0;
-    GCOL_Result r = read_curv_bytes(
+    GCOL_Result r = gcol_icc_read_curve(
         alloc, lim, tag + pos, tag_size - pos, &c[i], &consumed);
     if (r != GCOL_OK) {
       for (uint8_t j = 0; j < i; j++) {

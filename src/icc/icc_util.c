@@ -159,177 +159,97 @@ GCOL_Result gcol_icc_curve_decode(
   return GCOL_ERR_INTERNAL;
 }
 
-GCOL_Result gcol_icc_curve_encode(
-    const gcol_icc_curve_t * c, double linear, double * encoded) {
-  if (!c || !encoded) {
-    return GCOL_ERR_INVALID;
-  }
-  linear = clamp01(linear);
-  switch (c->kind) {
-  case GCOL_ICC_CURVE_IDENTITY:
-    *encoded = linear;
-    return GCOL_OK;
-  case GCOL_ICC_CURVE_GAMMA:
-    if (!(c->gamma > 0.0)) {
-      return GCOL_ERR_CORRUPT;
-    }
-    *encoded = gmath_pow(linear, 1.0 / c->gamma);
-    return GCOL_OK;
-  case GCOL_ICC_CURVE_SAMPLED: {
-    if (!c->samples || c->sample_count < 2) {
-      return GCOL_ERR_CORRUPT;
-    }
-    /* Invert by scanning the monotonically increasing sample table. */
-    double target = linear * 65535.0;
-    if (target <= (double)c->samples[0]) {
-      *encoded = 0.0;
-      return GCOL_OK;
-    }
-    size_t last = c->sample_count - 1u;
-    if (target >= (double)c->samples[last]) {
-      *encoded = 1.0;
-      return GCOL_OK;
-    }
-    size_t lo = 0;
-    size_t hi = last;
-    while (hi - lo > 1u) {
-      size_t mid = lo + (hi - lo) / 2u;
-      if ((double)c->samples[mid] <= target) {
-        lo = mid;
-      } else {
-        hi = mid;
+/* How far @p c strays from the IEC 61966-2.1 decode curve, over a fine grid
+ * and every node of a table. */
+static double distance_from_srgb(const GCOL_Curve * c) {
+  GCOL_Curve srgb = {0};
+  srgb.transfer = GCOL_TRANSFER_SRGB;
+  const size_t grids[2] = {4096u,
+      c->transfer == GCOL_TRANSFER_SAMPLED ? c->sample_count : 2u};
+  double worst = 0.0;
+  for (int g = 0; g < 2; g++) {
+    for (size_t i = 0; i < grids[g]; i++) {
+      const double x = (double)i / (double)(grids[g] - 1u);
+      const double d = gmath_fabs(
+          gcol_curve_decode(c, x) - gcol_curve_decode(&srgb, x));
+      if (d > worst) {
+        worst = d;
       }
     }
-    double a = (double)c->samples[lo];
-    double b = (double)c->samples[hi];
-    double t = (b > a) ? (target - a) / (b - a) : 0.0;
-    *encoded = ((double)lo + t) / (double)last;
-    return GCOL_OK;
   }
-  case GCOL_ICC_CURVE_PARAMETRIC: {
-    /* Invert by bisection; the ICC functions are designed monotone. */
-    double lo = 0.0;
-    double hi = 1.0;
-    for (int i = 0; i < 48; i++) {
-      double mid = 0.5 * (lo + hi);
-      double y = 0.0;
-      GCOL_Result r = gcol_icc_curve_decode(c, mid, &y);
-      if (r != GCOL_OK) {
-        return r;
-      }
-      if (y < linear) {
-        lo = mid;
-      } else {
-        hi = mid;
-      }
-    }
-    *encoded = 0.5 * (lo + hi);
-    return GCOL_OK;
-  }
-  }
-  return GCOL_ERR_INTERNAL;
+  return worst;
 }
 
-/** True when sampled values match the IEC 61966-2.1 decode curve. */
-static bool samples_match_srgb(const uint16_t * samples, size_t n) {
-  if (n < 2) {
-    return false;
-  }
-  for (size_t i = 0; i < n; i++) {
-    double x = (double)i / (double)(n - 1u);
-    double lin = x <= 0.04045 ? x / 12.92 : gmath_pow((x + 0.055) / 1.055, 2.4);
-    long expect = (long)(lin * 65535.0 + 0.5);
-    if (expect < 0) {
-      expect = 0;
-    }
-    if (expect > 65535) {
-      expect = 65535;
-    }
-    long got = (long)samples[i];
-    long d = got - expect;
-    if (d < 0) {
-      d = -d;
-    }
-    /* Allow ±2 LSB for s15-scale rounding across generators. */
-    if (d > 2) {
-      return false;
-    }
-  }
-  return true;
-}
-
-GCOL_Result gcol_icc_curve_to_transfer(
-    const gcol_icc_curve_t * c, GCOL_Color_Info * info) {
-  if (!c || !info) {
+GCOL_Result gcol_icc_curve_describe(
+    const gcol_icc_curve_t * c, GCOL_Curve * out) {
+  if (!c || !out) {
     return GCOL_ERR_INVALID;
   }
+  memset(out, 0, sizeof(*out));
   switch (c->kind) {
   case GCOL_ICC_CURVE_IDENTITY:
-    info->transfer = GCOL_TRANSFER_LINEAR;
-    info->gamma_value = 1.0;
+    out->transfer = GCOL_TRANSFER_LINEAR;
+    out->gamma_value = 1.0;
     return GCOL_OK;
   case GCOL_ICC_CURVE_GAMMA:
-    if (gmath_fabs(c->gamma - 1.0) < 1e-6) {
-      info->transfer = GCOL_TRANSFER_LINEAR;
-      info->gamma_value = 1.0;
-    } else {
-      info->transfer = GCOL_TRANSFER_GAMMA;
-      info->gamma_value = c->gamma;
-    }
+    out->transfer = c->gamma == 1.0 ? GCOL_TRANSFER_LINEAR
+                                    : GCOL_TRANSFER_GAMMA;
+    out->gamma_value = c->gamma;
     return GCOL_OK;
   case GCOL_ICC_CURVE_SAMPLED:
-    if (samples_match_srgb(c->samples, c->sample_count)) {
-      info->transfer = GCOL_TRANSFER_SRGB;
-      (void)gcol_transfer_conventions(GCOL_TRANSFER_SRGB, &info->reference,
-          &info->sample_scale, &info->white_luminance);
-      return GCOL_OK;
+    if (!c->samples || c->sample_count < 2u) {
+      return GCOL_ERR_CORRUPT;
     }
-    /* Arbitrary sampled curve: keep LINEAR here is wrong; leave UNKNOWN and
-     * let a transform built from the profile's curves use the samples. */
-    info->transfer = GCOL_TRANSFER_UNKNOWN;
+    out->transfer = GCOL_TRANSFER_SAMPLED;
+    out->samples = c->samples;
+    out->sample_count = c->sample_count;
+    /* Rounding and interpolation of a table of sRGB stay within 2.5 codes. */
+    if (distance_from_srgb(out) <= 2.5 / 65535.0) {
+      memset(out, 0, sizeof(*out));
+      out->transfer = GCOL_TRANSFER_SRGB;
+    }
     return GCOL_OK;
   case GCOL_ICC_CURVE_PARAMETRIC: {
-    /* Expand ICC functions 0..4 into the type-4 param vector Color_Info holds. */
-    info->transfer = GCOL_TRANSFER_PARAMETRIC;
-    memset(info->transfer_params, 0, sizeof(info->transfer_params));
+    /* Functions 0..4 (ICC.1 10.18) in the terms of the fullest, type 4:
+     * {g, a, b, c, d, e, f}. */
     const double * p = c->para;
+    double * t = out->transfer_params;
+    if (!(p[0] > 0.0)) {
+      return GCOL_ERR_CORRUPT;
+    }
+    if (c->para_function == 0u) {
+      out->transfer = p[0] == 1.0 ? GCOL_TRANSFER_LINEAR : GCOL_TRANSFER_GAMMA;
+      out->gamma_value = p[0];
+      return GCOL_OK;
+    }
+    out->transfer = GCOL_TRANSFER_PARAMETRIC;
+    t[0] = p[0];
+    t[1] = p[1];
+    t[2] = p[2];
     switch (c->para_function) {
-    case 0: /* Y = X^g */
-      info->transfer_params[0] = p[0];
-      info->transfer_params[1] = 1.0;
-      break;
-    case 1: /* Y = (aX+b)^g for X >= -b/a, else 0 */
-      info->transfer_params[0] = p[0];
-      info->transfer_params[1] = p[1];
-      info->transfer_params[2] = p[2];
-      if (gmath_fabs(p[1]) > 1e-18) {
-        info->transfer_params[4] = -p[2] / p[1];
+    case 1: /* (aX+b)^g for X >= -b/a, else 0 */
+    case 2: /* (aX+b)^g + c for X >= -b/a, else c */
+      t[4] = p[1] != 0.0 ? -p[2] / p[1] : 0.0;
+      if (c->para_function == 2u) {
+        t[5] = p[3];
+        t[6] = p[3];
       }
       break;
-    case 2: /* Y = (aX+b)^g + c for X >= -b/a, else c */
-      info->transfer_params[0] = p[0];
-      info->transfer_params[1] = p[1];
-      info->transfer_params[2] = p[2];
-      info->transfer_params[5] = p[3]; /* e */
-      info->transfer_params[6] = p[3]; /* f = c so below-threshold is constant c */
-      if (gmath_fabs(p[1]) > 1e-18) {
-        info->transfer_params[4] = -p[2] / p[1];
-      }
+    case 3: /* (aX+b)^g for X >= d, else cX */
+      t[3] = p[3];
+      t[4] = p[4];
       break;
-    case 3: /* Y = (aX+b)^g for X >= d, else cX */
-      info->transfer_params[0] = p[0];
-      info->transfer_params[1] = p[1];
-      info->transfer_params[2] = p[2];
-      info->transfer_params[3] = p[3];
-      info->transfer_params[4] = p[4];
-      break;
-    case 4: /* full type 4 */
-      for (int i = 0; i < 7; i++) {
-        info->transfer_params[i] = p[i];
+    case 4:
+      for (int i = 3; i < 7; i++) {
+        t[i] = p[i];
       }
       break;
     default:
       return GCOL_ERR_CORRUPT;
+    }
+    if (distance_from_srgb(out) <= 1e-4) {
+      memset(out, 0, sizeof(*out));
+      out->transfer = GCOL_TRANSFER_SRGB;
     }
     return GCOL_OK;
   }

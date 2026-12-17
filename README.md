@@ -14,13 +14,15 @@ space", not "what is this particular monitor doing today".
 **Phases 0 through 4 are done.** The library owns the colour description
 (`GCOL_Color_Info` and the enums around it), the named-gamut and
 transfer-convention tables, H.273 CICP → description
-(`gcol_cicp_to_color_info`), matrix/TRC and LUT ICC parse
-(`gcol_icc_write` / `gcol_icc_parse`), colour maths, relative-colorimetric
+(`gcol_cicp_to_color_info`), matrix/TRC and LUT ICC parse with each channel's
+own curve, matrix/TRC and gray ICC write (version 2.1 or 4.4, for any gamut
+and every transfer), colour maths, relative-colorimetric
 RGB↔RGB and gray↔RGB transforms (float output unbounded, as littleCMS's
-is), CMYK LUT transforms with `cmyk_polarity`, PQ/HLG with
+is; below zero the curves mirror, or follow littleCMS with
+`GCOL_TRANSFORM_NEGATIVE_UNMIRRORED`), CMYK LUT transforms with
+`cmyk_polarity`, PQ/HLG with
 absolute scale, and SGI LogL16, LogLuv24 and LogLuv32 ↔ XYZ. `libs/image`
-depends on this library for the description types. The plan is in the workspace at
-`planning/color.md`.
+depends on this library for the description types.
 
 | Phase | Content | Status |
 | --- | --- | --- |

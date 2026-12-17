@@ -27,9 +27,11 @@
 #include "icc_internal.h"
 #include "icc_lut.h"
 
+#include <ghoti.io/color/cicp.h>
 #include <ghoti.io/color/math.h>
 
 #include "../math/matrix_internal.h"
+#include "../transfer/transfer_internal.h"
 
 #include <ghoti.io/security/md5.h>
 
@@ -42,9 +44,15 @@ static void * gcol_alloc(const GCOL_Allocator * a, size_t n, size_t sz) {
   return a->calloc_fn(a->ctx, n, sz);
 }
 
+/* True when [offset, offset + length) lies inside size bytes.  Written without
+ * the addition, which wraps where size_t is 32 bits. */
+static bool in_range(size_t size, uint32_t offset, uint32_t length) {
+  return (size_t)offset <= size && (size_t)length <= size - (size_t)offset;
+}
+
 static GCOL_Result read_xyz_tag(const unsigned char * bytes, size_t size,
     uint32_t offset, uint32_t tag_size, double out[3]) {
-  if (tag_size < 20u || (size_t)offset + (size_t)tag_size > size) {
+  if (tag_size < 20u || !in_range(size, offset, tag_size)) {
     return GCOL_ERR_CORRUPT;
   }
   const unsigned char * p = bytes + offset;
@@ -57,47 +65,95 @@ static GCOL_Result read_xyz_tag(const unsigned char * bytes, size_t size,
   return GCOL_OK;
 }
 
-static GCOL_Result read_curv_tag(const GCOL_Allocator * alloc,
+/* A TRC tag: curveType or parametricCurveType. */
+static GCOL_Result read_trc_tag(const GCOL_Allocator * alloc,
     const GCOL_Limits * lim, const unsigned char * bytes, size_t size,
     uint32_t offset, uint32_t tag_size, gcol_icc_curve_t * out) {
-  if (tag_size < 12u || (size_t)offset + (size_t)tag_size > size) {
+  if (tag_size < 12u || !in_range(size, offset, tag_size)) {
     return GCOL_ERR_CORRUPT;
   }
   const unsigned char * p = bytes + offset;
-  if (gcol_icc_read_u32(p) != GCOL_ICC_SIG_CURV) {
+  const uint32_t type = gcol_icc_read_u32(p);
+  if (type != GCOL_ICC_SIG_CURV && type != GCOL_ICC_SIG_PARA) {
     return GCOL_ERR_UNSUPPORTED;
   }
-  uint32_t count = gcol_icc_read_u32(p + 8);
-  if ((size_t)count > lim->curve_samples) {
-    return GCOL_ERR_LIMIT;
-  }
-  size_t need = (count == 1u) ? 14u : (12u + (size_t)count * 2u);
-  if (need > (size_t)tag_size) {
+  size_t consumed = 0;
+  return gcol_icc_read_curve(alloc, lim, p, tag_size, out, &consumed);
+}
+
+/* multiLocalizedUnicodeType: the first English record, else the first, as
+ * UTF-8. */
+static GCOL_Result read_mluc(const GCOL_Allocator * alloc,
+    const unsigned char * p, size_t tag_size, char ** out) {
+  if (tag_size < 16u) {
     return GCOL_ERR_CORRUPT;
   }
-  gcol_icc_curve_clear(out, alloc);
+  const uint32_t count = gcol_icc_read_u32(p + 8);
+  const uint32_t record = gcol_icc_read_u32(p + 12);
   if (count == 0u) {
-    out->kind = GCOL_ICC_CURVE_IDENTITY;
-    out->gamma = 1.0;
     return GCOL_OK;
   }
-  if (count == 1u) {
-    out->kind = GCOL_ICC_CURVE_GAMMA;
-    out->gamma = (double)gcol_icc_read_u16(p + 12) / 256.0;
-    if (!(out->gamma > 0.0)) {
-      return GCOL_ERR_CORRUPT;
+  if (record < 12u || (size_t)count > (tag_size - 16u) / record) {
+    return GCOL_ERR_CORRUPT;
+  }
+  const unsigned char * pick = p + 16;
+  for (uint32_t i = 0; i < count; i++) {
+    const unsigned char * r = p + 16 + (size_t)i * record;
+    if (r[0] == 'e' && r[1] == 'n') {
+      pick = r;
+      break;
     }
-    return GCOL_OK;
   }
-  out->kind = GCOL_ICC_CURVE_SAMPLED;
-  out->sample_count = count;
-  out->samples = (uint16_t *)gcol_alloc(alloc, count, sizeof(uint16_t));
-  if (!out->samples) {
+  const uint32_t length = gcol_icc_read_u32(pick + 4);
+  const uint32_t offset = gcol_icc_read_u32(pick + 8);
+  if (!in_range(tag_size, offset, length)) {
+    return GCOL_ERR_CORRUPT;
+  }
+  const size_t units = length / 2u;
+  /* At most three bytes of UTF-8 to a UTF-16 unit (four to a pair). */
+  char * text = (char *)gcol_alloc(alloc, units * 3u + 1u, 1);
+  if (!text) {
     return GCOL_ERR_OOM;
   }
-  for (uint32_t i = 0; i < count; i++) {
-    out->samples[i] = gcol_icc_read_u16(p + 12 + (size_t)i * 2u);
+  const unsigned char * s = p + offset;
+  size_t n = 0;
+  for (size_t i = 0; i < units; i++) {
+    uint32_t c = gcol_icc_read_u16(s + 2u * i);
+    if (c == 0u) {
+      break;
+    }
+    if (c >= 0xD800u && c <= 0xDFFFu) {
+      const uint32_t low = i + 1u < units ? gcol_icc_read_u16(s + 2u * i + 2u)
+                                          : 0u;
+      if (c <= 0xDBFFu && low >= 0xDC00u && low <= 0xDFFFu) {
+        c = 0x10000u + ((c - 0xD800u) << 10) + (low - 0xDC00u);
+        i++;
+      }
+      else {
+        c = 0xFFFDu;
+      }
+    }
+    if (c < 0x80u) {
+      text[n++] = (char)c;
+    }
+    else if (c < 0x800u) {
+      text[n++] = (char)(0xC0u | (c >> 6));
+      text[n++] = (char)(0x80u | (c & 0x3Fu));
+    }
+    else if (c < 0x10000u) {
+      text[n++] = (char)(0xE0u | (c >> 12));
+      text[n++] = (char)(0x80u | ((c >> 6) & 0x3Fu));
+      text[n++] = (char)(0x80u | (c & 0x3Fu));
+    }
+    else {
+      text[n++] = (char)(0xF0u | (c >> 18));
+      text[n++] = (char)(0x80u | ((c >> 12) & 0x3Fu));
+      text[n++] = (char)(0x80u | ((c >> 6) & 0x3Fu));
+      text[n++] = (char)(0x80u | (c & 0x3Fu));
+    }
   }
+  text[n] = '\0';
+  *out = text;
   return GCOL_OK;
 }
 
@@ -105,15 +161,18 @@ static GCOL_Result read_desc_tag(const GCOL_Allocator * alloc,
     const unsigned char * bytes, size_t size, uint32_t offset,
     uint32_t tag_size, char ** out) {
   *out = NULL;
-  if (tag_size < 12u || (size_t)offset + (size_t)tag_size > size) {
+  if (tag_size < 12u || !in_range(size, offset, tag_size)) {
     return GCOL_ERR_CORRUPT;
   }
   const unsigned char * p = bytes + offset;
+  if (gcol_icc_read_u32(p) == GCOL_ICC_SIG_MLUC) {
+    return read_mluc(alloc, p, tag_size, out);
+  }
   if (gcol_icc_read_u32(p) != GCOL_ICC_SIG_DESC_TYPE) {
     return GCOL_OK;
   }
   uint32_t ascii_len = gcol_icc_read_u32(p + 8);
-  if (ascii_len == 0u || 12u + (size_t)ascii_len > (size_t)tag_size) {
+  if (ascii_len == 0u || (size_t)ascii_len > (size_t)tag_size - 12u) {
     return GCOL_ERR_CORRUPT;
   }
   if (p[12 + ascii_len - 1u] != 0) {
@@ -128,6 +187,8 @@ static GCOL_Result read_desc_tag(const GCOL_Allocator * alloc,
   return GCOL_OK;
 }
 
+/* ::GCOL_OK and the tag's place; ::GCOL_ERR_UNSUPPORTED when the table has no
+ * such tag; ::GCOL_ERR_CORRUPT when it names bytes that are not there. */
 static GCOL_Result find_tag(const unsigned char * bytes, size_t size,
     uint32_t tag_count, uint32_t sig, uint32_t * offset, uint32_t * tag_size) {
   for (uint32_t i = 0; i < tag_count; i++) {
@@ -136,13 +197,66 @@ static GCOL_Result find_tag(const unsigned char * bytes, size_t size,
     if (gcol_icc_read_u32(e) == sig) {
       *offset = gcol_icc_read_u32(e + 4);
       *tag_size = gcol_icc_read_u32(e + 8);
-      if (*tag_size == 0u || (size_t)*offset + (size_t)*tag_size > size) {
+      if (*tag_size == 0u || !in_range(size, *offset, *tag_size)) {
         return GCOL_ERR_CORRUPT;
       }
       return GCOL_OK;
     }
   }
-  return GCOL_ERR_CORRUPT;
+  return GCOL_ERR_UNSUPPORTED;
+}
+
+/* find_tag() for a tag the profile cannot be read without. */
+static GCOL_Result need_tag(const unsigned char * bytes, size_t size,
+    uint32_t tag_count, uint32_t sig, uint32_t * offset, uint32_t * tag_size) {
+  GCOL_Result r = find_tag(bytes, size, tag_count, sig, offset, tag_size);
+  return r == GCOL_ERR_UNSUPPORTED ? GCOL_ERR_CORRUPT : r;
+}
+
+/* chad, lumi and cicp: each optional, each wrong if present and malformed. */
+static GCOL_Result read_optional_tags(const unsigned char * p, size_t size,
+    uint32_t tag_count, GCOL_ICC_Profile * prof) {
+  uint32_t off = 0, tsz = 0;
+  GCOL_Result r =
+      find_tag(p, size, tag_count, GCOL_ICC_SIG_CHAD, &off, &tsz);
+  if (r == GCOL_OK) {
+    if (tsz < 8u + 36u || gcol_icc_read_u32(p + off) != GCOL_ICC_SIG_SF32) {
+      return GCOL_ERR_CORRUPT;
+    }
+    for (int i = 0; i < 9; i++) {
+      prof->chad[i] = gcol_icc_read_s15f16(p + off + 8 + 4 * i);
+    }
+    prof->has_chad = true;
+  }
+  else if (r != GCOL_ERR_UNSUPPORTED) {
+    return r;
+  }
+
+  r = find_tag(p, size, tag_count, GCOL_ICC_SIG_LUMI, &off, &tsz);
+  if (r == GCOL_OK) {
+    double xyz[3];
+    r = read_xyz_tag(p, size, off, tsz, xyz);
+    if (r != GCOL_OK) {
+      return r;
+    }
+    prof->luminance = xyz[1] > 0.0 ? xyz[1] : 0.0;
+  }
+  else if (r != GCOL_ERR_UNSUPPORTED) {
+    return r;
+  }
+
+  r = find_tag(p, size, tag_count, GCOL_ICC_SIG_CICP, &off, &tsz);
+  if (r == GCOL_OK) {
+    if (tsz < 12u || gcol_icc_read_u32(p + off) != GCOL_ICC_SIG_CICP) {
+      return GCOL_ERR_CORRUPT;
+    }
+    memcpy(prof->cicp, p + off + 8, 4);
+    prof->has_cicp = true;
+  }
+  else if (r != GCOL_ERR_UNSUPPORTED) {
+    return r;
+  }
+  return GCOL_OK;
 }
 
 static GCOL_Result compute_profile_id(const GCOL_Allocator * alloc,
@@ -177,8 +291,9 @@ static GCOL_Result load_a2b_tag(const GCOL_Allocator * alloc,
     bool pcs_to_device, gcol_icc_lut_t ** out_slot) {
   *out_slot = NULL;
   uint32_t off = 0, tsz = 0;
-  if (find_tag(p, size, tag_count, sig, &off, &tsz) != GCOL_OK) {
-    return GCOL_OK;
+  const GCOL_Result found = find_tag(p, size, tag_count, sig, &off, &tsz);
+  if (found != GCOL_OK) {
+    return found == GCOL_ERR_UNSUPPORTED ? GCOL_OK : found;
   }
   gcol_icc_lut_t * lut =
       (gcol_icc_lut_t *)gcol_alloc(alloc, 1, sizeof(gcol_icc_lut_t));
@@ -223,15 +338,29 @@ static GCOL_Result load_a2b_tag(const GCOL_Allocator * alloc,
   return GCOL_OK;
 }
 
+static const double pcs_white[3] = {0.9642, 1.0, 0.8249};
+
+/* A colorant may sum to a negative number (ACES AP0's blue does); only a zero
+ * sum has no chromaticity. */
 static void xyz_to_xy(const double xyz[3], GCOL_Chromaticity * c) {
-  double sum = xyz[0] + xyz[1] + xyz[2];
-  if (!(sum > 0.0)) {
+  const double sum = xyz[0] + xyz[1] + xyz[2];
+  if (sum == 0.0) {
     c->x = 0.0;
     c->y = 0.0;
     return;
   }
   c->x = xyz[0] / sum;
   c->y = xyz[1] / sum;
+}
+
+static void matrix_to_gamut(
+    const double m[9], const double white[3], GCOL_Gamut * g) {
+  GCOL_Chromaticity * primary[3] = {&g->red, &g->green, &g->blue};
+  for (int c = 0; c < 3; c++) {
+    const double column[3] = {m[c], m[3 + c], m[6 + c]};
+    xyz_to_xy(column, primary[c]);
+  }
+  xyz_to_xy(white, &g->white);
 }
 
 static bool matrix_near(const double a[9], const double b[9], double tol) {
@@ -243,9 +372,14 @@ static bool matrix_near(const double a[9], const double b[9], double tol) {
   return true;
 }
 
+static GCOL_Chromaticity d50_chromaticity(void) {
+  GCOL_Chromaticity c;
+  xyz_to_xy(pcs_white, &c);
+  return c;
+}
+
 /** Try to name the gamut by matching D50-adapted published colorants. */
 static bool match_named_gamut(const double rgb_to_xyz_d50[9], GCOL_Gamut * out) {
-  static const GCOL_Chromaticity d50 = {0.3457, 0.3585};
   for (int p = (int)GCOL_PRIMARIES_UNKNOWN + 1; p < (int)GCOL_PRIMARIES_COUNT;
        p++) {
     GCOL_Gamut g;
@@ -253,12 +387,10 @@ static bool match_named_gamut(const double rgb_to_xyz_d50[9], GCOL_Gamut * out) 
       continue;
     }
     double m_native[9];
-    if (gcol_gamut_to_xyz(&g, m_native) != GCOL_OK) {
-      continue;
-    }
     double adapt[9];
-    if (gcol_chromatic_adapt(g.white, d50, GCOL_CAT_BRADFORD, adapt) !=
-        GCOL_OK) {
+    if (gcol_gamut_to_xyz(&g, m_native) != GCOL_OK ||
+        gcol_chromatic_adapt(g.white, d50_chromaticity(), GCOL_CAT_BRADFORD,
+            adapt) != GCOL_OK) {
       continue;
     }
     double m_d50[9];
@@ -270,6 +402,88 @@ static bool match_named_gamut(const double rgb_to_xyz_d50[9], GCOL_Gamut * out) 
     }
   }
   return false;
+}
+
+/** The white and, for RGB, the primaries the profile's data was made under. */
+static void recover_gamut(
+    const GCOL_ICC_Profile * profile, GCOL_Color_Info * out) {
+  const bool rgb = profile->has_rgb_matrix;
+
+  /* chad is the adaptation that was applied, so undoing it is the answer. */
+  double inverse[9];
+  if (profile->has_chad && gcol_mat3_inv(profile->chad, inverse)) {
+    double white[3];
+    gcol_mat3_vec(inverse, pcs_white, white);
+    GCOL_Gamut g = {{0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}};
+    if (rgb) {
+      double native[9];
+      gcol_mat3_mul(inverse, profile->rgb_to_xyz_d50, native);
+      matrix_to_gamut(native, white, &g);
+      /* The file's numbers carry 1/65536 of rounding; a named space is
+       * stated by its published values. */
+      const GCOL_Primaries named = gcol_gamut_identify(&g, 2e-4);
+      GCOL_Gamut published;
+      if (gcol_gamut_named(named, &published)) {
+        g = published;
+      }
+    }
+    else {
+      xyz_to_xy(white, &g.white);
+    }
+    out->gamut = g;
+    out->white_stated = true;
+    out->primaries_stated = rgb;
+    return;
+  }
+
+  if (rgb && match_named_gamut(profile->rgb_to_xyz_d50, &out->gamut)) {
+    out->primaries_stated = true;
+    out->white_stated = true;
+    return;
+  }
+
+  /* Before version 4 a display profile's wtpt held the display's own white,
+   * with the colorants adapted to D50 and nothing saying how.  Bradford is
+   * the adaptation ICC.1 Annex E recommends. */
+  bool off_d50 = false;
+  for (int i = 0; i < 3; i++) {
+    off_d50 = off_d50 || gmath_fabs(profile->wtpt[i] - pcs_white[i]) > 1e-3;
+  }
+  const bool native_wtpt = (profile->version >> 24) < 4u &&
+      profile->profile_class == GCOL_ICC_SIG_MNTR && off_d50;
+
+  if (!rgb) {
+    xyz_to_xy(profile->wtpt, &out->gamut.white);
+    out->white_stated = true;
+    return;
+  }
+
+  if (native_wtpt) {
+    GCOL_Chromaticity white;
+    xyz_to_xy(profile->wtpt, &white);
+    double back[9];
+    if (gcol_chromatic_adapt(d50_chromaticity(), white, GCOL_CAT_BRADFORD,
+            back) == GCOL_OK) {
+      double native[9];
+      gcol_mat3_mul(back, profile->rgb_to_xyz_d50, native);
+      matrix_to_gamut(native, profile->wtpt, &out->gamut);
+      out->primaries_stated = true;
+      out->white_stated = true;
+      return;
+    }
+  }
+
+  /* The colorants as they stand, under the white they add up to, so that the
+   * description's matrix is the profile's matrix. */
+  double sum[3];
+  for (int r = 0; r < 3; r++) {
+    sum[r] = profile->rgb_to_xyz_d50[3 * r] +
+        profile->rgb_to_xyz_d50[3 * r + 1] +
+        profile->rgb_to_xyz_d50[3 * r + 2];
+  }
+  matrix_to_gamut(profile->rgb_to_xyz_d50, sum, &out->gamut);
+  out->primaries_stated = true;
+  out->white_stated = true;
 }
 
 GCOL_API GCOL_Result gcol_icc_parse(const GCOL_Allocator * alloc,
@@ -342,12 +556,18 @@ GCOL_API GCOL_Result gcol_icc_parse(const GCOL_Allocator * alloc,
   }
 
   uint32_t off = 0, tsz = 0;
-  if (find_tag(p, size, tag_count, GCOL_ICC_SIG_DESC, &off, &tsz) == GCOL_OK) {
-    GCOL_Result dr = read_desc_tag(alloc, p, size, off, tsz, &prof->description);
-    if (dr != GCOL_OK) {
-      gcol_icc_free(prof);
-      return dr;
-    }
+  GCOL_Result opt = read_optional_tags(p, size, tag_count, prof);
+  if (opt != GCOL_OK) {
+    gcol_icc_free(prof);
+    return opt;
+  }
+  opt = find_tag(p, size, tag_count, GCOL_ICC_SIG_DESC, &off, &tsz);
+  if (opt == GCOL_OK) {
+    opt = read_desc_tag(alloc, p, size, off, tsz, &prof->description);
+  }
+  if (opt != GCOL_OK && opt != GCOL_ERR_UNSUPPORTED) {
+    gcol_icc_free(prof);
+    return opt;
   }
 
   const bool pcs_xyz = (prof->pcs == GCOL_ICC_SIG_XYZ);
@@ -400,7 +620,12 @@ GCOL_API GCOL_Result gcol_icc_parse(const GCOL_Allocator * alloc,
   }
 
   /* Media white: needed for absolute colorimetric on the LUT path too. */
-  if (find_tag(p, size, tag_count, GCOL_ICC_SIG_WTPT, &off, &tsz) == GCOL_OK) {
+  opt = find_tag(p, size, tag_count, GCOL_ICC_SIG_WTPT, &off, &tsz);
+  if (opt != GCOL_OK && opt != GCOL_ERR_UNSUPPORTED) {
+    gcol_icc_free(prof);
+    return opt;
+  }
+  if (opt == GCOL_OK) {
     double w[3];
     GCOL_Result wr = read_xyz_tag(p, size, off, tsz, w);
     if (wr != GCOL_OK) {
@@ -412,7 +637,12 @@ GCOL_API GCOL_Result gcol_icc_parse(const GCOL_Allocator * alloc,
     prof->wtpt[2] = w[2];
     prof->has_wtpt = true;
   }
-  if (find_tag(p, size, tag_count, GCOL_ICC_SIG_BKPT, &off, &tsz) == GCOL_OK) {
+  opt = find_tag(p, size, tag_count, GCOL_ICC_SIG_BKPT, &off, &tsz);
+  if (opt != GCOL_OK && opt != GCOL_ERR_UNSUPPORTED) {
+    gcol_icc_free(prof);
+    return opt;
+  }
+  if (opt == GCOL_OK) {
     double b[3];
     GCOL_Result br = read_xyz_tag(p, size, off, tsz, b);
     if (br != GCOL_OK) {
@@ -440,74 +670,34 @@ GCOL_API GCOL_Result gcol_icc_parse(const GCOL_Allocator * alloc,
   }
 
   if (prof->data_space == GCOL_ICC_SIG_RGB) {
-    double r[3], g[3], b[3], w[3];
-    GCOL_Result rr;
-    rr = find_tag(p, size, tag_count, GCOL_ICC_SIG_RXYZ, &off, &tsz);
-    if (rr != GCOL_OK) {
-      gcol_icc_free(prof);
-      return rr;
-    }
-    rr = read_xyz_tag(p, size, off, tsz, r);
-    if (rr != GCOL_OK) {
-      gcol_icc_free(prof);
-      return rr;
-    }
-    rr = find_tag(p, size, tag_count, GCOL_ICC_SIG_GXYZ, &off, &tsz);
-    if (rr != GCOL_OK) {
-      gcol_icc_free(prof);
-      return rr;
-    }
-    rr = read_xyz_tag(p, size, off, tsz, g);
-    if (rr != GCOL_OK) {
-      gcol_icc_free(prof);
-      return rr;
-    }
-    rr = find_tag(p, size, tag_count, GCOL_ICC_SIG_BXYZ, &off, &tsz);
-    if (rr != GCOL_OK) {
-      gcol_icc_free(prof);
-      return rr;
-    }
-    rr = read_xyz_tag(p, size, off, tsz, b);
-    if (rr != GCOL_OK) {
-      gcol_icc_free(prof);
-      return rr;
-    }
-    rr = find_tag(p, size, tag_count, GCOL_ICC_SIG_WTPT, &off, &tsz);
-    if (rr != GCOL_OK) {
-      gcol_icc_free(prof);
-      return rr;
-    }
-    rr = read_xyz_tag(p, size, off, tsz, w);
-    if (rr != GCOL_OK) {
-      gcol_icc_free(prof);
-      return rr;
-    }
-    /* Columns are the colorants. */
-    prof->rgb_to_xyz_d50[0] = r[0];
-    prof->rgb_to_xyz_d50[1] = g[0];
-    prof->rgb_to_xyz_d50[2] = b[0];
-    prof->rgb_to_xyz_d50[3] = r[1];
-    prof->rgb_to_xyz_d50[4] = g[1];
-    prof->rgb_to_xyz_d50[5] = b[1];
-    prof->rgb_to_xyz_d50[6] = r[2];
-    prof->rgb_to_xyz_d50[7] = g[2];
-    prof->rgb_to_xyz_d50[8] = b[2];
-    prof->wtpt[0] = w[0];
-    prof->wtpt[1] = w[1];
-    prof->wtpt[2] = w[2];
-    prof->has_wtpt = true;
-
+    static const uint32_t xyz_sigs[3] = {
+        GCOL_ICC_SIG_RXYZ, GCOL_ICC_SIG_GXYZ, GCOL_ICC_SIG_BXYZ};
     static const uint32_t trc_sigs[3] = {
         GCOL_ICC_SIG_RTRC, GCOL_ICC_SIG_GTRC, GCOL_ICC_SIG_BTRC};
     gcol_icc_curve_t * curves[3] = {
         &prof->trc_r, &prof->trc_g, &prof->trc_b};
+    /* The media white is required of every profile this reads. */
+    if (!prof->has_wtpt) {
+      gcol_icc_free(prof);
+      return GCOL_ERR_CORRUPT;
+    }
     for (int i = 0; i < 3; i++) {
-      rr = find_tag(p, size, tag_count, trc_sigs[i], &off, &tsz);
-      if (rr != GCOL_OK) {
-        gcol_icc_free(prof);
-        return rr;
+      double column[3];
+      GCOL_Result rr =
+          need_tag(p, size, tag_count, xyz_sigs[i], &off, &tsz);
+      if (rr == GCOL_OK) {
+        rr = read_xyz_tag(p, size, off, tsz, column);
       }
-      rr = read_curv_tag(alloc, &lim, p, size, off, tsz, curves[i]);
+      if (rr == GCOL_OK) {
+        /* Columns are the colorants. */
+        prof->rgb_to_xyz_d50[i] = column[0];
+        prof->rgb_to_xyz_d50[3 + i] = column[1];
+        prof->rgb_to_xyz_d50[6 + i] = column[2];
+        rr = need_tag(p, size, tag_count, trc_sigs[i], &off, &tsz);
+      }
+      if (rr == GCOL_OK) {
+        rr = read_trc_tag(alloc, &lim, p, size, off, tsz, curves[i]);
+      }
       if (rr != GCOL_OK) {
         gcol_icc_free(prof);
         return rr;
@@ -516,27 +706,15 @@ GCOL_API GCOL_Result gcol_icc_parse(const GCOL_Allocator * alloc,
     prof->has_rgb_matrix = true;
     prof->matrix_trc = true;
   } else if (prof->data_space == GCOL_ICC_SIG_GRAY) {
-    double w[3];
+    if (!prof->has_wtpt) {
+      gcol_icc_free(prof);
+      return GCOL_ERR_CORRUPT;
+    }
     GCOL_Result rr =
-        find_tag(p, size, tag_count, GCOL_ICC_SIG_WTPT, &off, &tsz);
-    if (rr != GCOL_OK) {
-      gcol_icc_free(prof);
-      return rr;
+        need_tag(p, size, tag_count, GCOL_ICC_SIG_KTRC, &off, &tsz);
+    if (rr == GCOL_OK) {
+      rr = read_trc_tag(alloc, &lim, p, size, off, tsz, &prof->trc_k);
     }
-    rr = read_xyz_tag(p, size, off, tsz, w);
-    if (rr != GCOL_OK) {
-      gcol_icc_free(prof);
-      return rr;
-    }
-    prof->wtpt[0] = w[0];
-    prof->wtpt[1] = w[1];
-    prof->wtpt[2] = w[2];
-    rr = find_tag(p, size, tag_count, GCOL_ICC_SIG_KTRC, &off, &tsz);
-    if (rr != GCOL_OK) {
-      gcol_icc_free(prof);
-      return rr;
-    }
-    rr = read_curv_tag(alloc, &lim, p, size, off, tsz, &prof->trc_k);
     if (rr != GCOL_OK) {
       gcol_icc_free(prof);
       return rr;
@@ -691,6 +869,59 @@ GCOL_API GCOL_Result gcol_icc_profile_id(
   return GCOL_OK;
 }
 
+GCOL_API GCOL_Result gcol_icc_cicp(
+    const GCOL_ICC_Profile * profile, uint8_t out[4]) {
+  if (!profile || !out) {
+    return GCOL_ERR_INVALID;
+  }
+  if (!profile->has_cicp) {
+    return GCOL_ERR_UNSUPPORTED;
+  }
+  memcpy(out, profile->cicp, 4);
+  return GCOL_OK;
+}
+
+static void set_curve(GCOL_Color_Info * out, const GCOL_Curve * c) {
+  out->transfer = c->transfer;
+  out->gamma_value = c->gamma_value;
+  memcpy(out->transfer_params, c->transfer_params,
+      sizeof(out->transfer_params));
+  out->transfer_samples = c->samples;
+  out->transfer_sample_count = c->sample_count;
+  if (c->transfer == GCOL_TRANSFER_SRGB) {
+    (void)gcol_transfer_conventions(GCOL_TRANSFER_SRGB, &out->reference,
+        &out->sample_scale, &out->white_luminance);
+  }
+}
+
+/* cicp names the data's encoding; take its transfer only where the profile's
+ * own curve is that function, since a profile whose curve differs (a
+ * tone-mapped rendition of HDR content, say) means its curve. */
+static void apply_cicp(const GCOL_ICC_Profile * profile,
+    const GCOL_Curve * curve, GCOL_Color_Info * out) {
+  if (!profile->has_cicp || profile->cicp[2] != 0u) {
+    return;
+  }
+  GCOL_Color_Info named;
+  gcol_color_info_default(&named);
+  (void)gcol_cicp_to_color_info(profile->cicp[0], profile->cicp[1], &named);
+  GCOL_Curve c;
+  if (gcol_color_info_curve(&named, 0u, &c) != GCOL_OK) {
+    return;
+  }
+  for (int i = 0; i <= 256; i++) {
+    const double x = (double)i / 256.0;
+    if (gmath_fabs(gcol_curve_decode(&c, x) - gcol_curve_decode(curve, x)) >
+        1e-3) {
+      return;
+    }
+  }
+  set_curve(out, &c);
+  out->reference = named.reference;
+  out->sample_scale = named.sample_scale;
+  out->white_luminance = named.white_luminance;
+}
+
 GCOL_API GCOL_Result gcol_icc_to_color_info(
     const GCOL_ICC_Profile * profile, GCOL_Color_Info * out) {
   if (!profile || !out) {
@@ -702,42 +933,39 @@ GCOL_API GCOL_Result gcol_icc_to_color_info(
   gcol_color_info_default(out);
   out->intent = profile->intent;
 
+  GCOL_Curve curve[3];
   if (profile->has_gray_trc) {
-    GCOL_Result tr = gcol_icc_curve_to_transfer(&profile->trc_k, out);
-    if (tr != GCOL_OK) {
-      return tr;
+    GCOL_Result r = gcol_icc_curve_describe(&profile->trc_k, &curve[0]);
+    if (r != GCOL_OK) {
+      return r;
     }
-    xyz_to_xy(profile->wtpt, &out->gamut.white);
-    out->white_stated = true;
-    return GCOL_OK;
+    set_curve(out, &curve[0]);
   }
-
-  if (!profile->has_rgb_matrix) {
-    return GCOL_ERR_UNSUPPORTED;
+  else {
+    if (!profile->has_rgb_matrix) {
+      return GCOL_ERR_UNSUPPORTED;
+    }
+    const gcol_icc_curve_t * trc[3] = {
+        &profile->trc_r, &profile->trc_g, &profile->trc_b};
+    for (int i = 0; i < 3; i++) {
+      GCOL_Result r = gcol_icc_curve_describe(trc[i], &curve[i]);
+      if (r != GCOL_OK) {
+        return r;
+      }
+    }
+    if (gcol_curve_equal(&curve[0], &curve[1]) &&
+        gcol_curve_equal(&curve[0], &curve[2])) {
+      set_curve(out, &curve[0]);
+      apply_cicp(profile, &curve[0], out);
+    }
+    else {
+      out->transfer = GCOL_TRANSFER_PER_CHANNEL;
+      memcpy(out->channel_curves, curve, sizeof(curve));
+    }
   }
-
-  GCOL_Gamut named;
-  if (match_named_gamut(profile->rgb_to_xyz_d50, &named)) {
-    out->gamut = named;
-    out->primaries_stated = true;
-    out->white_stated = true;
-  } else {
-    /* Fall back to chromaticities of the D50-adapted colorants. Transform
-     * still works: gamut_to_xyz under that white recovers the matrix. */
-    double r[3] = {profile->rgb_to_xyz_d50[0], profile->rgb_to_xyz_d50[3],
-        profile->rgb_to_xyz_d50[6]};
-    double g[3] = {profile->rgb_to_xyz_d50[1], profile->rgb_to_xyz_d50[4],
-        profile->rgb_to_xyz_d50[7]};
-    double b[3] = {profile->rgb_to_xyz_d50[2], profile->rgb_to_xyz_d50[5],
-        profile->rgb_to_xyz_d50[8]};
-    xyz_to_xy(r, &out->gamut.red);
-    xyz_to_xy(g, &out->gamut.green);
-    xyz_to_xy(b, &out->gamut.blue);
-    xyz_to_xy(profile->wtpt, &out->gamut.white);
-    out->primaries_stated = true;
-    out->white_stated = true;
+  recover_gamut(profile, out);
+  if (profile->luminance > 0.0) {
+    out->white_luminance = profile->luminance;
   }
-
-  /* Prefer the red TRC; the corpus uses identical curves per channel. */
-  return gcol_icc_curve_to_transfer(&profile->trc_r, out);
+  return GCOL_OK;
 }

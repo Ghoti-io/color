@@ -68,7 +68,7 @@ GCOL_API GCOL_Result gcol_chromatic_adapt(GCOL_Chromaticity from,
     }
     return GCOL_OK;
   }
-  if (!(from.y > 0.0) || !(to.y > 0.0) || !gcol_finite(from.x) || !gcol_finite(from.y) ||
+  if (from.y == 0.0 || to.y == 0.0 || !gcol_finite(from.x) || !gcol_finite(from.y) ||
       !gcol_finite(to.x) || !gcol_finite(to.y)) {
     return GCOL_ERR_INVALID;
   }

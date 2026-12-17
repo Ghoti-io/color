@@ -33,6 +33,7 @@
 #include "../icc/icc_internal.h"
 #include "../icc/icc_lut.h"
 #include "../math/matrix_internal.h"
+#include "../transfer/transfer_internal.h"
 
 #include <math.h>
 #include <string.h>
@@ -42,6 +43,15 @@ enum {
   GCOL_XFORM_ICC_LUT = 1,  ///< Device→PCS→RGB destination.
   GCOL_XFORM_ICC_B2A = 2   ///< RGB→PCS→device (BToA / destination CMYK).
 };
+
+/** One channel's curve as the transform holds it: its own copy of a table,
+ * and for a sampled destination the envelope the inverse searches. */
+typedef struct {
+  GCOL_Curve curve;
+  uint16_t * table;    ///< Owned; curve.samples points here when SAMPLED.
+  uint16_t * envelope; ///< Owned; NULL unless a sampled destination.
+  bool falls;          ///< The sampled table falls.
+} gcol_xform_curve_t;
 
 struct GCOL_Transform {
   GCOL_Allocator alloc;
@@ -79,6 +89,10 @@ struct GCOL_Transform {
   const GCOL_ICC_Profile * icc_profile;
   uint8_t src_channels;
   uint8_t dst_channels;
+  gcol_xform_curve_t src_curve[3];
+  gcol_xform_curve_t dst_curve[3];
+  /** Source over destination white when both are absolute, else 1. */
+  double absolute_ratio;
 };
 
 static const GCOL_Chromaticity gcol_pcs_d50 = {0.3457, 0.3585};
@@ -95,7 +109,7 @@ static void abs_scale_from_profile(const GCOL_ICC_Profile * profile,
     return;
   }
   for (int i = 0; i < 3; i++) {
-    if (gcol_pcs_d50_xyz[i] > 0.0) {
+    if (profile->wtpt[i] > 0.0) {
       out[i] = profile->wtpt[i] / gcol_pcs_d50_xyz[i];
     }
   }
@@ -223,9 +237,15 @@ static void setup_tone_map(GCOL_Transform * x, const GCOL_Color_Info * src,
   if ((flags & GCOL_TRANSFORM_TONE_MAP) == 0u) {
     return;
   }
-  if (!src || src->sample_scale != GCOL_SAMPLE_SCALE_ABSOLUTE ||
-      src->transfer != GCOL_TRANSFER_PQ) {
+  if (!src || src->sample_scale != GCOL_SAMPLE_SCALE_ABSOLUTE) {
     return;
+  }
+  for (unsigned i = 0; i < 3u; i++) {
+    GCOL_Curve c;
+    if (gcol_color_info_curve(src, i, &c) != GCOL_OK ||
+        c.transfer != GCOL_TRANSFER_PQ) {
+      return;
+    }
   }
   double src_peak = src->white_luminance;
   if (!(src_peak > 0.0)) {
@@ -422,55 +442,143 @@ static GCOL_Result build_rgb_to_pcs(
   return GCOL_OK;
 }
 
+/** cd/m^2 of a full-scale sample of an absolute description, or 0. */
+static double absolute_white(
+    const GCOL_Color_Info * info, const GCOL_Curve * curve) {
+  if (info->white_luminance > 0.0) {
+    return info->white_luminance;
+  }
+  double conventional = 0.0;
+  (void)gcol_transfer_conventions(
+      curve->transfer, NULL, NULL, &conventional);
+  return conventional;
+}
+
 /**
- * Decode transfer to relative linear light in [0, ~1], honouring absolute PQ.
- * Absolute samples become relative by dividing by white_luminance (or the
- * transfer's conventional peak). That is the display-referred absolute→relative
- * tone map for this phase: a hard scale, not a filmic curve.
+ * Decode channel @p c to linear light relative to the source's white.  A PQ
+ * sample of an absolute description is divided by white_luminance (10000
+ * cd/m^2 when unstated): a hard scale, not a filmic curve.
  */
-static double decode_to_relative(const GCOL_Color_Info * info, double encoded) {
-  double lin = gcol_transfer_decode(info, encoded);
-  if (info->sample_scale == GCOL_SAMPLE_SCALE_ABSOLUTE) {
-    double peak = info->white_luminance;
-    if (!(peak > 0.0)) {
-      double conv = 0.0;
-      (void)gcol_transfer_conventions(
-          info->transfer, NULL, NULL, &conv);
-      peak = conv > 0.0 ? conv : 1.0;
-    }
-    /* PQ decode yields normalised [0,1] of 10000 nits; scale to nits then
-     * to relative of the stated white. */
-    if (info->transfer == GCOL_TRANSFER_PQ) {
-      const double nits = lin * 10000.0;
-      lin = nits / peak;
-    } else {
-      lin = lin; /* already relative-looking; white_luminance documents it */
-      (void)peak;
-    }
+static double decode_to_relative(
+    const GCOL_Transform * x, unsigned c, double encoded) {
+  const gcol_xform_curve_t * h = &x->src_curve[c];
+  const bool unmirrored =
+      (x->flags & GCOL_TRANSFORM_NEGATIVE_UNMIRRORED) != 0u;
+  double lin = gcol_curve_eval_decode(&h->curve, encoded, unmirrored);
+  if (x->src.sample_scale == GCOL_SAMPLE_SCALE_ABSOLUTE &&
+      h->curve.transfer == GCOL_TRANSFER_PQ) {
+    /* PQ decode yields a fraction of 10000 cd/m^2. */
+    lin = lin * 10000.0 / absolute_white(&x->src, &h->curve);
   }
   return lin;
 }
 
 static double encode_from_relative(
-    const GCOL_Color_Info * info, double linear) {
-  if (info->sample_scale == GCOL_SAMPLE_SCALE_ABSOLUTE &&
-      info->transfer == GCOL_TRANSFER_PQ) {
-    double peak = info->white_luminance;
-    if (!(peak > 0.0)) {
-      peak = 10000.0;
-    }
-    const double nits = linear * peak;
-    linear = nits / 10000.0;
+    const GCOL_Transform * x, unsigned c, double linear) {
+  const gcol_xform_curve_t * h = &x->dst_curve[c];
+  if (x->dst.sample_scale == GCOL_SAMPLE_SCALE_ABSOLUTE &&
+      h->curve.transfer == GCOL_TRANSFER_PQ) {
+    linear = linear * absolute_white(&x->dst, &h->curve) / 10000.0;
   }
-  return gcol_transfer_encode(info, linear);
+  if (h->envelope) {
+    return gcol_table_invert_envelope(
+        h->envelope, h->curve.sample_count, h->falls, linear);
+  }
+  return gcol_curve_eval_encode(&h->curve, linear,
+      (x->flags & GCOL_TRANSFORM_NEGATIVE_UNMIRRORED) != 0u);
 }
 
+/* The pointers are the caller's; the transform keeps its own curve copies. */
 static void copy_info(GCOL_Color_Info * dst, const GCOL_Color_Info * src) {
   *dst = *src;
   dst->icc_bytes = NULL;
   dst->icc_size = 0;
   dst->icc_linked_path = NULL;
+  dst->transfer_samples = NULL;
+  dst->transfer_sample_count = 0;
+  for (int i = 0; i < 3; i++) {
+    dst->channel_curves[i].samples = NULL;
+    dst->channel_curves[i].sample_count = 0;
+  }
 }
+
+#define GCOL_TRANSFORM_FLAGS                                             \
+  (GCOL_TRANSFORM_CLIP | GCOL_TRANSFORM_BPC | GCOL_TRANSFORM_TONE_MAP |  \
+      GCOL_TRANSFORM_NEGATIVE_UNMIRRORED)
+
+/* The arguments every create function takes. */
+static bool arguments_ok(
+    GCOL_Rendering_Intent intent, uint32_t flags, int cmyk_polarity) {
+  return (unsigned)intent < (unsigned)GCOL_INTENT_COUNT &&
+      (flags & ~(uint32_t)GCOL_TRANSFORM_FLAGS) == 0u &&
+      (unsigned)cmyk_polarity < (unsigned)GCOL_CMYK_POLARITY_COUNT;
+}
+
+/**
+ * Check one endpoint's description: ::GCOL_OK with its @p channels curves in
+ * @p out, ::GCOL_ERR_UNSUPPORTED where it states no transfer (or a
+ * destination curve that has no inverse), ::GCOL_ERR_INVALID where it states
+ * something that is not a curve.
+ */
+static GCOL_Result endpoint_curves(const GCOL_Color_Info * info,
+    unsigned channels, bool destination, GCOL_Curve out[3]) {
+  if ((unsigned)info->transfer >= (unsigned)GCOL_TRANSFER_COUNT ||
+      (unsigned)info->reference >= (unsigned)GCOL_REFERENCE_COUNT ||
+      (unsigned)info->sample_scale >= (unsigned)GCOL_SAMPLE_SCALE_COUNT) {
+    return GCOL_ERR_INVALID;
+  }
+  if (channels == 1u && info->transfer == GCOL_TRANSFER_PER_CHANNEL) {
+    return GCOL_ERR_INVALID;
+  }
+  for (unsigned i = 0; i < channels; i++) {
+    GCOL_Result r = gcol_color_info_curve(info, i, &out[i]);
+    if (r != GCOL_OK) {
+      return r;
+    }
+    if (destination && !gcol_curve_is_invertible(&out[i])) {
+      return GCOL_ERR_UNSUPPORTED;
+    }
+  }
+  return GCOL_OK;
+}
+
+static uint16_t * copy_table(
+    const GCOL_Allocator * a, const uint16_t * samples, size_t n) {
+  uint16_t * t = (uint16_t *)a->calloc_fn(a->ctx, n, sizeof(uint16_t));
+  if (t) {
+    memcpy(t, samples, n * sizeof(uint16_t));
+  }
+  return t;
+}
+
+/* Copy @p curves into @p out; on failure the caller frees the transform. */
+static GCOL_Result hold_curves(const GCOL_Allocator * a,
+    const GCOL_Curve curves[3], unsigned channels, bool destination,
+    gcol_xform_curve_t out[3]) {
+  for (unsigned i = 0; i < channels; i++) {
+    out[i].curve = curves[i];
+    out[i].curve.samples = NULL;
+    if (curves[i].transfer != GCOL_TRANSFER_SAMPLED) {
+      continue;
+    }
+    const size_t n = curves[i].sample_count;
+    out[i].table = copy_table(a, curves[i].samples, n);
+    if (!out[i].table) {
+      return GCOL_ERR_OOM;
+    }
+    out[i].curve.samples = out[i].table;
+    out[i].falls = gcol_table_falls(out[i].table, n);
+    if (destination) {
+      out[i].envelope = copy_table(a, out[i].table, n);
+      if (!out[i].envelope) {
+        return GCOL_ERR_OOM;
+      }
+      gcol_table_envelope(out[i].table, n, out[i].envelope);
+    }
+  }
+  return GCOL_OK;
+}
+
 
 /**
  * A gray endpoint as a 3x3 on (lin, 0, 0): the white scaled by the sample
@@ -481,7 +589,7 @@ static GCOL_Result build_gray_to_pcs(
   double w[3];
   if (absolute) {
     const GCOL_Chromaticity c = info->gamut.white;
-    if (!(c.y > 0.0)) {
+    if (c.y == 0.0 || !(c.y == c.y) || !(c.x == c.x)) {
       return GCOL_ERR_INVALID;
     }
     w[0] = c.x / c.y;
@@ -528,14 +636,24 @@ GCOL_API GCOL_Result gcol_transform_create_model(const GCOL_Allocator * alloc,
       (!dst_gray && !dst->primaries_stated)) {
     return GCOL_ERR_INVALID;
   }
-  if (src->transfer == GCOL_TRANSFER_UNKNOWN ||
-      dst->transfer == GCOL_TRANSFER_UNKNOWN) {
-    return GCOL_ERR_UNSUPPORTED;
+  if (!arguments_ok(intent, flags, GCOL_CMYK_POLARITY_UNKNOWN)) {
+    return GCOL_ERR_INVALID;
   }
   if (intent != GCOL_INTENT_RELATIVE_COLORIMETRIC &&
       intent != GCOL_INTENT_ABSOLUTE_COLORIMETRIC) {
     /* Perceptual / saturation: vendor-defined; not implemented. */
     return GCOL_ERR_UNSUPPORTED;
+  }
+  const unsigned src_channels = src_gray ? 1u : 3u;
+  const unsigned dst_channels = dst_gray ? 1u : 3u;
+  GCOL_Curve src_curves[3] = {{0}};
+  GCOL_Curve dst_curves[3] = {{0}};
+  GCOL_Result cr = endpoint_curves(src, src_channels, false, src_curves);
+  if (cr == GCOL_OK) {
+    cr = endpoint_curves(dst, dst_channels, true, dst_curves);
+  }
+  if (cr != GCOL_OK) {
+    return cr;
   }
   if (!alloc) {
     alloc = gcol_allocator_default();
@@ -576,8 +694,8 @@ GCOL_API GCOL_Result gcol_transform_create_model(const GCOL_Allocator * alloc,
   copy_info(&x->dst, dst);
   x->kind = GCOL_XFORM_MATRIX;
   x->flags = flags;
-  x->src_channels = src_gray ? 1u : 3u;
-  x->dst_channels = dst_gray ? 1u : 3u;
+  x->src_channels = (uint8_t)src_channels;
+  x->dst_channels = (uint8_t)dst_channels;
   x->lut = NULL;
   x->icc_profile = NULL;
   x->cmyk_polarity = GCOL_CMYK_POLARITY_UNKNOWN;
@@ -586,6 +704,24 @@ GCOL_API GCOL_Result gcol_transform_create_model(const GCOL_Allocator * alloc,
   memcpy(x->pcs_to_dst, pcs_to_dst, sizeof(x->pcs_to_dst));
   setup_bpc_matrix(x, src, dst, flags);
   setup_tone_map(x, src, dst, flags);
+  x->absolute_ratio = 1.0;
+  if (!x->tone_map_enabled &&
+      src->sample_scale == GCOL_SAMPLE_SCALE_ABSOLUTE &&
+      dst->sample_scale == GCOL_SAMPLE_SCALE_ABSOLUTE) {
+    const double s = absolute_white(src, &src_curves[0]);
+    const double d = absolute_white(dst, &dst_curves[0]);
+    if (s > 0.0 && d > 0.0) {
+      x->absolute_ratio = s / d;
+    }
+  }
+  cr = hold_curves(alloc, src_curves, src_channels, false, x->src_curve);
+  if (cr == GCOL_OK) {
+    cr = hold_curves(alloc, dst_curves, dst_channels, true, x->dst_curve);
+  }
+  if (cr != GCOL_OK) {
+    gcol_transform_free(x);
+    return cr;
+  }
   *out = x;
   return GCOL_OK;
 }
@@ -598,7 +734,7 @@ GCOL_API GCOL_Result gcol_transform_create_icc(const GCOL_Allocator * alloc,
     return GCOL_ERR_INVALID;
   }
   *out = NULL;
-  if (!src || !dst) {
+  if (!src || !dst || !arguments_ok(intent, flags, (int)cmyk_polarity)) {
     return GCOL_ERR_INVALID;
   }
   const gcol_icc_lut_t * lut = gcol_icc_a2b_for_intent(src, intent);
@@ -608,6 +744,11 @@ GCOL_API GCOL_Result gcol_transform_create_icc(const GCOL_Allocator * alloc,
   if (!dst->primaries_stated || !dst->white_stated ||
       dst->transfer == GCOL_TRANSFER_UNKNOWN) {
     return GCOL_ERR_INVALID;
+  }
+  GCOL_Curve dst_curves[3] = {{0}};
+  GCOL_Result cr = endpoint_curves(dst, 3u, true, dst_curves);
+  if (cr != GCOL_OK) {
+    return cr;
   }
   if (src->data_space == GCOL_ICC_SIG_CMYK) {
     if (cmyk_polarity != GCOL_CMYK_POLARITY_INK &&
@@ -650,6 +791,12 @@ GCOL_API GCOL_Result gcol_transform_create_icc(const GCOL_Allocator * alloc,
   memcpy(x->pcs_to_dst, pcs_to_dst, sizeof(x->pcs_to_dst));
   setup_bpc_icc_src(x, src, dst, flags);
   setup_tone_map(x, NULL, dst, flags); /* device→PCS has no PQ Color_Info */
+  x->absolute_ratio = 1.0;
+  cr = hold_curves(alloc, dst_curves, 3u, true, x->dst_curve);
+  if (cr != GCOL_OK) {
+    gcol_transform_free(x);
+    return cr;
+  }
   *out = x;
   return GCOL_OK;
 }
@@ -662,7 +809,7 @@ GCOL_API GCOL_Result gcol_transform_create_to_icc(const GCOL_Allocator * alloc,
     return GCOL_ERR_INVALID;
   }
   *out = NULL;
-  if (!src || !dst) {
+  if (!src || !dst || !arguments_ok(intent, flags, (int)cmyk_polarity)) {
     return GCOL_ERR_INVALID;
   }
   const gcol_icc_lut_t * lut = gcol_icc_b2a_for_intent(dst, intent);
@@ -672,6 +819,11 @@ GCOL_API GCOL_Result gcol_transform_create_to_icc(const GCOL_Allocator * alloc,
   if (!src->primaries_stated || !src->white_stated ||
       src->transfer == GCOL_TRANSFER_UNKNOWN) {
     return GCOL_ERR_INVALID;
+  }
+  GCOL_Curve src_curves[3] = {{0}};
+  GCOL_Result cr = endpoint_curves(src, 3u, false, src_curves);
+  if (cr != GCOL_OK) {
+    return cr;
   }
   if (dst->data_space == GCOL_ICC_SIG_CMYK) {
     if (cmyk_polarity != GCOL_CMYK_POLARITY_INK &&
@@ -709,6 +861,12 @@ GCOL_API GCOL_Result gcol_transform_create_to_icc(const GCOL_Allocator * alloc,
   memset(x->pcs_to_dst, 0, sizeof(x->pcs_to_dst));
   setup_bpc_icc_dst(x, src, dst, flags);
   setup_tone_map(x, src, NULL, flags);
+  x->absolute_ratio = 1.0;
+  cr = hold_curves(alloc, src_curves, 3u, false, x->src_curve);
+  if (cr != GCOL_OK) {
+    gcol_transform_free(x);
+    return cr;
+  }
   *out = x;
   return GCOL_OK;
 }
@@ -717,7 +875,19 @@ GCOL_API void gcol_transform_free(GCOL_Transform * xform) {
   if (!xform) {
     return;
   }
-  xform->alloc.free_fn(xform->alloc.ctx, xform);
+  const GCOL_Allocator a = xform->alloc;
+  for (unsigned i = 0; i < 3u; i++) {
+    gcol_xform_curve_t * held[2] = {&xform->src_curve[i], &xform->dst_curve[i]};
+    for (unsigned s = 0; s < 2u; s++) {
+      if (held[s]->table) {
+        a.free_fn(a.ctx, held[s]->table);
+      }
+      if (held[s]->envelope) {
+        a.free_fn(a.ctx, held[s]->envelope);
+      }
+    }
+  }
+  a.free_fn(a.ctx, xform);
 }
 
 GCOL_API GCOL_Result gcol_transform_apply(const GCOL_Transform * xform,
@@ -753,9 +923,9 @@ GCOL_API GCOL_Result gcol_transform_apply(const GCOL_Transform * xform,
 
     if (xform->kind == GCOL_XFORM_ICC_B2A) {
       double lin[3];
-      lin[0] = decode_to_relative(&xform->src, ch[0]);
-      lin[1] = decode_to_relative(&xform->src, ch[1]);
-      lin[2] = decode_to_relative(&xform->src, ch[2]);
+      lin[0] = decode_to_relative(xform, 0u, ch[0]);
+      lin[1] = decode_to_relative(xform, 1u, ch[1]);
+      lin[2] = decode_to_relative(xform, 2u, ch[2]);
       double xyz[3];
       gcol_mat3_vec(xform->src_to_pcs, lin, xyz);
       apply_tone_map(xform, xyz);
@@ -786,7 +956,7 @@ GCOL_API GCOL_Result gcol_transform_apply(const GCOL_Transform * xform,
     }
 
     double lin_dst[3];
-    double enc_dst[3];
+    double enc_dst[3] = {0.0, 0.0, 0.0};
     if (xform->kind == GCOL_XFORM_ICC_LUT) {
       double device[4];
       for (unsigned c = 0; c < nsrc; c++) {
@@ -810,12 +980,15 @@ GCOL_API GCOL_Result gcol_transform_apply(const GCOL_Transform * xform,
       apply_tone_map(xform, xyz);
       gcol_mat3_vec(xform->pcs_to_dst, xyz, lin_dst);
     } else {
-      double lin[3];
-      lin[0] = decode_to_relative(&xform->src, ch[0]);
-      lin[1] = decode_to_relative(&xform->src, ch[1]);
-      lin[2] = decode_to_relative(&xform->src, ch[2]);
+      double lin[3] = {0.0, 0.0, 0.0};
+      for (unsigned c = 0; c < nsrc; c++) {
+        lin[c] = decode_to_relative(xform, c, ch[c]);
+      }
       double xyz[3];
       gcol_mat3_vec(xform->src_to_pcs, lin, xyz);
+      for (unsigned c = 0; c < 3u; c++) {
+        xyz[c] *= xform->absolute_ratio;
+      }
       apply_bpc(xform, xyz);
       apply_tone_map(xform, xyz);
       gcol_mat3_vec(xform->pcs_to_dst, xyz, lin_dst);
@@ -826,13 +999,11 @@ GCOL_API GCOL_Result gcol_transform_apply(const GCOL_Transform * xform,
       lin_dst[1] = clamp01(lin_dst[1]);
       lin_dst[2] = clamp01(lin_dst[2]);
     }
-    enc_dst[0] = encode_from_relative(&xform->dst, lin_dst[0]);
-    enc_dst[1] = encode_from_relative(&xform->dst, lin_dst[1]);
-    enc_dst[2] = encode_from_relative(&xform->dst, lin_dst[2]);
-    if (clip) {
-      enc_dst[0] = clamp01(enc_dst[0]);
-      enc_dst[1] = clamp01(enc_dst[1]);
-      enc_dst[2] = clamp01(enc_dst[2]);
+    for (unsigned c = 0; c < xform->dst_channels; c++) {
+      enc_dst[c] = encode_from_relative(xform, c, lin_dst[c]);
+      if (clip) {
+        enc_dst[c] = clamp01(enc_dst[c]);
+      }
     }
     write_channels(
         dst_layout, dp + i * dst_stride, enc_dst, xform->dst_channels, alpha);

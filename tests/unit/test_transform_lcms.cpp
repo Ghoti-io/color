@@ -151,7 +151,8 @@ TEST(TransformLcms, FloatTransformsAreUnboundedAsLittleCmsIs) {
   GCOL_Color_Info a = linear_srgb(), b = srgb();
   GCOL_Transform * x = nullptr;
   ASSERT_EQ(gcol_transform_create(nullptr, &a, &b,
-                GCOL_INTENT_RELATIVE_COLORIMETRIC, 0, &x),
+                GCOL_INTENT_RELATIVE_COLORIMETRIC,
+                GCOL_TRANSFORM_NEGATIVE_UNMIRRORED, &x),
       GCOL_OK);
   const GCOL_Sample_Layout lf = {GCOL_SAMPLE_FLOAT32, 3, GCOL_PIXEL_RGB};
   size_t outside = 0;
@@ -268,25 +269,23 @@ TEST(TransformLcms, SrgbToGrayIsLuminanceAsLittleCmsHasIt) {
   gcol_transform_free(x);
 }
 
-// Gray float into sRGB float, past 1 as well.  One line is left out by
-// name: littleCMS evaluates a pure gamma curve at a negative sample as 0,
-// and this library's GAMMA mirrors the sign (-(-v)^g), so gray -0.2 is
-// black there and a negative linear value here.  Both are conventions; the
-// sRGB curve, where the two agree, is the one the float section above pins.
+// Gray float into sRGB float, past both ends.  Below zero the two conventions
+// part: littleCMS evaluates a pure gamma curve there as 0, which
+// GCOL_TRANSFORM_NEGATIVE_UNMIRRORED asks for; by default it mirrors.
 TEST(TransformLcms, GrayFloatIsUnboundedAsLittleCmsIs) {
   const auto v = vectors();
   const auto & lines = v.at("gray_to_srgb_f");
   ASSERT_GT(lines.size(), 6u);
-  GCOL_Transform * x =
-      make(gray_g22(), GCOL_PIXEL_GRAY, srgb(), GCOL_PIXEL_RGB);
-  ASSERT_NE(x, nullptr);
+  const GCOL_Color_Info from = gray_g22(), to = srgb();
+  GCOL_Transform * x = nullptr;
+  ASSERT_EQ(gcol_transform_create_model(nullptr, &from, GCOL_PIXEL_GRAY, &to,
+                GCOL_PIXEL_RGB, GCOL_INTENT_RELATIVE_COLORIMETRIC,
+                GCOL_TRANSFORM_NEGATIVE_UNMIRRORED, &x),
+      GCOL_OK);
   const GCOL_Sample_Layout lg = {GCOL_SAMPLE_FLOAT32, 1, GCOL_PIXEL_GRAY};
   const GCOL_Sample_Layout lr = {GCOL_SAMPLE_FLOAT32, 3, GCOL_PIXEL_RGB};
   size_t compared = 0, above = 0;
   for (const Line & l : lines) {
-    if (l.in[0] < 0.0) {
-      continue;
-    }
     const float in = (float)l.in[0];
     float out[3];
     ASSERT_EQ(gcol_transform_apply(x, &lg, &in, &lr, out, 1), GCOL_OK);
@@ -298,7 +297,7 @@ TEST(TransformLcms, GrayFloatIsUnboundedAsLittleCmsIs) {
     above += l.out[0] > 1.0 ? 1u : 0u;
     compared++;
   }
-  EXPECT_EQ(compared, lines.size() - 1u);
+  EXPECT_EQ(compared, lines.size());
   EXPECT_GE(above, 2u);
   gcol_transform_free(x);
 }

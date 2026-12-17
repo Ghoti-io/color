@@ -27,7 +27,7 @@
  * may be shared across threads. Creation itself is not synchronised. A
  * caller-supplied allocator must be safe for concurrent use if creation races.
  *
- * Narrowing from float to an integer sample truncates; widening from an
+ * Writing an 8-bit sample rounds to nearest; widening from an
  * integer sample to float does not need a rounding rule. Values outside the
  * unit interval are clipped before encoding unless absolute HDR keeps them.
  *
@@ -126,8 +126,23 @@ typedef struct GCOL_Transform GCOL_Transform;
 #define GCOL_TRANSFORM_TONE_MAP 4u
 
 /**
+ * Evaluate the curves below zero as littleCMS does: sRGB and parametric
+ * curves continue their linear segment and a pure power gives 0.
+ *
+ * Without this flag they are extended by point symmetry about the value at
+ * zero, which for sRGB and a power curve is the sign-mirrored extension of
+ * IEC 61966-2-1 (sYCC), IEC 61966-2-4 and CSS Color 4; see
+ * ::gcol_transfer_decode.
+ */
+#define GCOL_TRANSFORM_NEGATIVE_UNMIRRORED 8u
+
+/**
  * @brief Build a transform from @p src into @p dst.
  *
+ * Sampled tables are copied, so the descriptions and any profile they came
+ * from may be freed afterwards.  When both sides are absolute the luminance is
+ * kept: a sample of N cd/m^2 is written as N cd/m^2 on the destination's
+ * scale (unless ::GCOL_TRANSFORM_TONE_MAP maps the peaks).
  * Supports matrix/TRC RGB descriptions under relative and absolute
  * colorimetric intents (PCS XYZ). Relative adapts through D50 (Bradford);
  * absolute skips chromatic adaptation so illuminant differences remain.
@@ -141,6 +156,12 @@ typedef struct GCOL_Transform GCOL_Transform;
  * @param intent Rendering intent.
  * @param flags Bitwise-or of GCOL_TRANSFORM_* flags, or 0.
  * @param out Receives the transform. Free with ::gcol_transform_free.
+ * @return ::GCOL_ERR_INVALID for an intent, flag bit or description field
+ *   outside its range, or a curve whose terms do not describe one;
+ *   ::GCOL_ERR_UNSUPPORTED for an unstated transfer, a destination curve with
+ *   no inverse (constant, or a falling parametric), or an intent the path
+ *   does not have.  The same checks of intent, flags and CMYK polarity apply
+ *   to the other create functions.
  */
 GCOL_API GCOL_Result gcol_transform_create(const GCOL_Allocator * alloc,
     const GCOL_Color_Info * src, const GCOL_Color_Info * dst,

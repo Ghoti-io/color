@@ -66,8 +66,15 @@
 #define gcol_color_info_set_gamut GHOTIIO_COLOR(gcol_color_info_set_gamut)
 #define gcol_transfer_conventions GHOTIIO_COLOR(gcol_transfer_conventions)
 #define gcol_color_info_default GHOTIIO_COLOR(gcol_color_info_default)
+#define GCOL_Curve GHOTIIO_COLOR(GCOL_Curve)
+#define gcol_color_info_curve GHOTIIO_COLOR(gcol_color_info_curve)
+#define gcol_curve_decode GHOTIIO_COLOR(gcol_curve_decode)
+#define gcol_curve_encode GHOTIIO_COLOR(gcol_curve_encode)
+#define gcol_transfer_decode_channel GHOTIIO_COLOR(gcol_transfer_decode_channel)
+#define gcol_transfer_encode_channel GHOTIIO_COLOR(gcol_transfer_encode_channel)
 #define gcol_cicp_to_color_info GHOTIIO_COLOR(gcol_cicp_to_color_info)
 #define gcol_icc_write GHOTIIO_COLOR(gcol_icc_write)
+#define gcol_icc_cicp GHOTIIO_COLOR(gcol_icc_cicp)
 #define gcol_icc_bytes_free GHOTIIO_COLOR(gcol_icc_bytes_free)
 
 /* Colour maths (phase 1). */

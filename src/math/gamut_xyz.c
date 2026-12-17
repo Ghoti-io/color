@@ -41,8 +41,29 @@
 /* Not isfinite: the Windows headers' macro converts its argument to float on one path, which -Wfloat-conversion refuses. */
 #define gcol_finite(x) (gmath_fabs((double) (x)) <= DBL_MAX)
 
+/* Only y == 0 has no XYZ: a negative y, as ACES AP0's blue has, is a point of
+ * the chromaticity plane like any other. */
 static int chroma_usable(const GCOL_Chromaticity * c) {
-  return c->y > 0.0 && gcol_finite(c->x) && gcol_finite(c->y);
+  return c->y != 0.0 && gcol_finite(c->x) && gcol_finite(c->y);
+}
+
+/* Twice the signed area of the triangle abc in the xy plane. */
+static double area2(const GCOL_Chromaticity * a, const GCOL_Chromaticity * b,
+    const GCOL_Chromaticity * c) {
+  return (b->x - a->x) * (c->y - a->y) - (c->x - a->x) * (b->y - a->y);
+}
+
+/* The matrix is singular exactly when the three primaries are collinear, or
+ * the white lies on a line through two of them (that third primary's scale is
+ * then zero).  Asked of the chromaticities, where the tolerance does not
+ * depend on how large a small y makes the XYZ; 1e-9 is far below what any
+ * format can state and far above rounding. */
+static int gamut_spans(const GCOL_Gamut * g) {
+  const double least = 1e-9;
+  return gmath_fabs(area2(&g->red, &g->green, &g->blue)) > least &&
+      gmath_fabs(area2(&g->white, &g->green, &g->blue)) > least &&
+      gmath_fabs(area2(&g->red, &g->white, &g->blue)) > least &&
+      gmath_fabs(area2(&g->red, &g->green, &g->white)) > least;
 }
 
 GCOL_API GCOL_Result gcol_gamut_to_xyz(const GCOL_Gamut * g, double m[9]) {
@@ -52,6 +73,9 @@ GCOL_API GCOL_Result gcol_gamut_to_xyz(const GCOL_Gamut * g, double m[9]) {
   if (!chroma_usable(&g->white) || !chroma_usable(&g->red) ||
       !chroma_usable(&g->green) || !chroma_usable(&g->blue)) {
     return GCOL_ERR_INVALID;
+  }
+  if (!gamut_spans(g)) {
+    return GCOL_ERR_UNSUPPORTED;
   }
 
   double r[3], gr[3], b[3], w[3];
@@ -68,10 +92,20 @@ GCOL_API GCOL_Result gcol_gamut_to_xyz(const GCOL_Gamut * g, double m[9]) {
   }
   double scale[3];
   gcol_mat3_vec(inv, w, scale);
+  double out[9];
   for (int col = 0; col < 3; col++) {
-    m[0 + col] = prim[0 + col] * scale[col];
-    m[3 + col] = prim[3 + col] * scale[col];
-    m[6 + col] = prim[6 + col] * scale[col];
+    out[0 + col] = prim[0 + col] * scale[col];
+    out[3 + col] = prim[3 + col] * scale[col];
+    out[6 + col] = prim[6 + col] * scale[col];
+  }
+  /* Coordinates so extreme that the XYZ overflows have no matrix either. */
+  for (int i = 0; i < 9; i++) {
+    if (!gcol_finite(out[i])) {
+      return GCOL_ERR_UNSUPPORTED;
+    }
+  }
+  for (int i = 0; i < 9; i++) {
+    m[i] = out[i];
   }
   return GCOL_OK;
 }

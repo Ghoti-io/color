@@ -113,6 +113,21 @@ typedef enum {
   GCOL_TRANSFER_BT1886, ///< ITU-R BT.1886, the reference CRT curve.
   GCOL_TRANSFER_PQ,     ///< SMPTE ST 2084 (perceptual quantizer).
   GCOL_TRANSFER_HLG,    ///< ITU-R BT.2100 hybrid log-gamma.
+  /**
+   * A table: two or more 16-bit entries spread evenly over encoded [0, 1],
+   * each the linear value in units of 1/65535, read with linear
+   * interpolation (ICC.1 curveType; a TIFF TransferFunction is the same
+   * shape).  See GCOL_Color_Info.transfer_samples.
+   */
+  GCOL_TRANSFER_SAMPLED,
+  /**
+   * Red, green and blue have different curves, held in
+   * GCOL_Color_Info.channel_curves.  Code that reads one curve for all three
+   * channels cannot act on this value, which is why it is a value of
+   * GCOL_Color_Info.transfer and not a flag beside it: use
+   * gcol_color_info_curve() or gcol_transfer_decode_channel().
+   */
+  GCOL_TRANSFER_PER_CHANNEL,
   GCOL_TRANSFER_COUNT
 } GCOL_Transfer;
 
@@ -183,6 +198,28 @@ typedef enum {
 
 /** @brief Number of terms in GCOL_Color_Info.transfer_params. */
 #define GCOL_TRANSFER_PARAM_COUNT 7
+
+/**
+ * @brief One channel's transfer curve.
+ *
+ * The same terms GCOL_Color_Info holds for all channels, as a value that can
+ * be held per channel and evaluated with gcol_curve_decode() and
+ * gcol_curve_encode().
+ */
+typedef struct {
+  GCOL_Transfer transfer; ///< Not UNKNOWN and not PER_CHANNEL.
+  double gamma_value;     ///< For GCOL_TRANSFER_GAMMA.
+  /** For GCOL_TRANSFER_PARAMETRIC: {g, a, b, c, d, e, f}. */
+  double transfer_params[GCOL_TRANSFER_PARAM_COUNT];
+  /** For GCOL_TRANSFER_SAMPLED; borrowed, never freed by this library. */
+  const uint16_t * samples;
+  size_t sample_count; ///< Entries in @a samples; at least 2 when SAMPLED.
+  /**
+   * For GCOL_TRANSFER_BT1886: black luminance as a fraction of white, the
+   * Lb/Lw of BT.1886's equation.  0 gives the pure 2.4 power.
+   */
+  double black_level;
+} GCOL_Curve;
 
 /**
  * @brief Color info attached to raster (spec §4.2).
@@ -258,6 +295,19 @@ typedef struct {
   const char * icc_linked_path;
   GCOL_CMYK_Polarity cmyk_polarity; ///< Interpretation of CMYK channels; use
                                     ///< when raster format is GIMG_PIXEL_CMYK8.
+  /**
+   * The table when @a transfer is GCOL_TRANSFER_SAMPLED.
+   *
+   * Borrowed, like @a icc_bytes: this struct never owns it.  A description
+   * filled by gcol_icc_to_color_info() points into the profile and is valid
+   * until gcol_icc_free(); copy the table to keep it longer.  A transform
+   * copies what it needs, so it does not depend on the table afterwards.
+   */
+  const uint16_t * transfer_samples;
+  size_t transfer_sample_count; ///< Entries in @a transfer_samples.
+  /** Red, green, blue when @a transfer is GCOL_TRANSFER_PER_CHANNEL.  Their
+   * tables are borrowed on the same terms as @a transfer_samples. */
+  GCOL_Curve channel_curves[3];
   uint8_t _reserved[4]; ///< Reserved; zero.
 } GCOL_Color_Info;
 
@@ -342,6 +392,24 @@ GCOL_API bool gcol_color_info_set_gamut(
 GCOL_API bool gcol_transfer_conventions(GCOL_Transfer transfer,
     GCOL_Reference * out_reference, GCOL_Sample_Scale * out_scale,
     double * out_white_luminance);
+
+/**
+ * @brief The curve @p info states for one channel.
+ *
+ * For GCOL_TRANSFER_PER_CHANNEL this is channel_curves[@p channel]; for any
+ * other transfer it is the one curve, whichever channel is asked.  For BT.1886
+ * the black level is black_luminance / white_luminance when both are stated.
+ *
+ * @param info The description.  Must not be NULL.
+ * @param channel 0 red (or gray), 1 green, 2 blue.
+ * @param out Receives the curve; untouched on failure.
+ * @return ::GCOL_OK; ::GCOL_ERR_UNSUPPORTED when no transfer is stated; or
+ *   ::GCOL_ERR_INVALID for a bad argument or a curve whose terms do not
+ *   describe one (a non-positive or non-finite gamma, a table of fewer than
+ *   two entries, a value outside the enum).
+ */
+GCOL_API GCOL_Result gcol_color_info_curve(
+    const GCOL_Color_Info * info, unsigned channel, GCOL_Curve * out);
 
 /**
  * @brief Initialize color info to unknown/default.

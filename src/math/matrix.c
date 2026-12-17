@@ -28,6 +28,7 @@
 
 #include <ghoti.io/math/basic.h>
 #include <ghoti.io/math/elementary.h>
+#include <float.h>
 #include <math.h>
 
 void gcol_mat3_mul(const double a[9], const double b[9], double out[9]) {
@@ -54,7 +55,7 @@ int gcol_mat3_inv(const double m[9], double out[9]) {
   const double d = m[3], e = m[4], f = m[5];
   const double g = m[6], h = m[7], i = m[8];
   const double det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
-  if (!(gmath_fabs(det) > 1e-18)) {
+  if (!(gmath_fabs(det) > 0.0) || !(gmath_fabs(det) <= DBL_MAX)) {
     return 0;
   }
   const double inv = 1.0 / det;

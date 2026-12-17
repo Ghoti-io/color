@@ -255,7 +255,7 @@ TEST(IccWriteParse, RoundTripSrgbGamma) {
 
   void * bytes = nullptr;
   size_t size = 0;
-  ASSERT_EQ(gcol_icc_write(nullptr, &info, &bytes, &size), GCOL_OK);
+  ASSERT_EQ(gcol_icc_write(nullptr, &info, 0, &bytes, &size), GCOL_OK);
   ASSERT_NE(bytes, nullptr);
   ASSERT_GT(size, 128u);
 

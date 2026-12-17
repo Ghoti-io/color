@@ -104,6 +104,11 @@ GCOL_API double gcol_tone_map_pq_eetf(double nits_in, double source_peak,
   if (e1 < 0.0) {
     e1 = 0.0;
   }
+  /* The roll-off is defined up to the source peak.  Past it the spline turns
+   * down, so content brighter than stated takes the peak's answer. */
+  if (e1 > 1.0) {
+    e1 = 1.0;
+  }
 
   const double max_lum = (pq_lmax - pq_lb) / span;
   const double min_lum = (pq_lmin - pq_lb) / span;

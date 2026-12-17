@@ -53,8 +53,11 @@ typedef enum {
 /**
  * @brief Build the 3x3 that maps linear RGB in @p g to CIE XYZ.
  *
- * Requires three primaries and a white point (all with y > 0). A half-stated
- * gamut is refused rather than completed with an invented white.
+ * Requires three primaries and a white point, each finite with y != 0; y may
+ * be negative, as ACES AP0's blue primary is. A half-stated gamut is refused
+ * rather than completed with an invented white.
+ * ::GCOL_ERR_UNSUPPORTED also covers collinear primaries and a white point
+ * on the line through two of them, where no usable matrix exists.
  *
  * @param g The gamut. Must not be NULL.
  * @param m Out: row-major RGB→XYZ. Untouched on failure.
@@ -84,6 +87,16 @@ GCOL_API GCOL_Result gcol_chromatic_adapt(GCOL_Chromaticity from,
  * Unknown or incomplete transfer returns the input unchanged. PQ and HLG use
  * their published EOTF/OETF. For PQ the result is normalised to [0, 1] of
  * 10000 cd/m^2; use ::gcol_linear_to_nits to obtain absolute luminance.
+ *
+ * Samples below zero: sRGB, gamma and parametric curves are extended by point
+ * symmetry about the value at zero, f(-x) = 2 f(0) - f(x), which for sRGB
+ * and a power curve is the sign-mirrored extension of IEC 61966-2-1 (sYCC),
+ * IEC 61966-2-4 and CSS Color 4.  A parametric curve that starts with a flat
+ * segment is evaluated as written.  PQ, HLG and sampled curves are defined on
+ * [0, 1] and clip; BT.1886 follows its max(V + b, 0).
+ *
+ * A description with GCOL_TRANSFER_PER_CHANNEL has no single curve and gives
+ * NaN; use ::gcol_transfer_decode_channel.
  */
 GCOL_API double gcol_transfer_decode(
     const GCOL_Color_Info * info, double encoded);
@@ -95,6 +108,40 @@ GCOL_API double gcol_transfer_decode(
  */
 GCOL_API double gcol_transfer_encode(
     const GCOL_Color_Info * info, double linear);
+
+/**
+ * @brief ::gcol_transfer_decode for one channel of @p info.
+ *
+ * @p channel is 0, 1 or 2; it matters only for GCOL_TRANSFER_PER_CHANNEL.
+ * A channel above 2 gives NaN.
+ */
+GCOL_API double gcol_transfer_decode_channel(
+    const GCOL_Color_Info * info, unsigned channel, double encoded);
+
+/**
+ * @brief ::gcol_transfer_encode for one channel of @p info.
+ */
+GCOL_API double gcol_transfer_encode_channel(
+    const GCOL_Color_Info * info, unsigned channel, double linear);
+
+/**
+ * @brief Decode through one curve; the rules of ::gcol_transfer_decode.
+ *
+ * A NULL or invalid curve returns the input unchanged.
+ */
+GCOL_API double gcol_curve_decode(const GCOL_Curve * curve, double encoded);
+
+/**
+ * @brief The inverse of ::gcol_curve_decode.
+ *
+ * A sampled table is inverted as ICC.1 Annex F.1 says: a value on a flat
+ * segment gives the highest encoded value that produces it, or the lowest
+ * when the segment runs to the end of the table, and a value outside the
+ * table's range gives the answer for the nearest value inside it.  Annex F
+ * leaves a table that is not monotonic undefined; here it is read as its
+ * running maximum (or minimum, for a falling table) from the start.
+ */
+GCOL_API double gcol_curve_encode(const GCOL_Curve * curve, double linear);
 
 /**
  * @brief Convert PQ-normalised (or absolute) linear light to cd/m^2.
