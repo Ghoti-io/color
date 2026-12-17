@@ -13,16 +13,16 @@ space", not "what is this particular monitor doing today".
 
 **Phases 0 through 4 are done.** The library owns the colour description
 (`GCOL_Color_Info` and the enums around it), the named-gamut and
-transfer-convention tables, H.273 CICP → description
-(`gcol_cicp_to_color_info`), matrix/TRC and LUT ICC parse with each channel's
-own curve, matrix/TRC and gray ICC write (version 2.1 or 4.4, for any gamut
-and every transfer), colour maths, relative-colorimetric
+transfer-convention tables, H.273 code points to a description and back
+(`gcol_cicp_to_color_info`, `gcol_color_info_to_cicp`), matrix/TRC and LUT ICC parse with each channel's
+own curve (gray profiles with an XYZ or a Lab PCS), matrix/TRC and gray ICC
+write (version 2.1 or 4.4, XYZ PCS, for any gamut and every transfer), colour maths, relative-colorimetric
 RGB↔RGB and gray↔RGB transforms (float output unbounded, as littleCMS's
 is; below zero the curves mirror, or follow littleCMS with
 `GCOL_TRANSFORM_NEGATIVE_UNMIRRORED`), CMYK LUT transforms with
 `cmyk_polarity`, PQ/HLG with
-absolute scale, and SGI LogL16, LogLuv24 and LogLuv32 ↔ XYZ. `libs/image`
-depends on this library for the description types.
+absolute scale, and SGI LogL16, LogLuv24 and LogLuv32 ↔ XYZ. `libs/image` depends on this library for the description types, the ICC reader and writer
+and the transforms.
 
 | Phase | Content | Status |
 | --- | --- | --- |
@@ -52,7 +52,7 @@ specification defines.
 
 littleCMS is a reference implementation and this library does not wrap it,
 for a reason that is easy to miss: **a shared dependency makes two readings
-one measurement.** If `libs/color` *was* lcms2, every gate that consulted
+one measurement.** If this library *was* lcms2, every gate that consulted
 lcms2 would agree by construction.
 
 The CMM pins are therefore separate programs, not link dependencies:

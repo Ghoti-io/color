@@ -44,6 +44,64 @@ static void * gcol_alloc(const GCOL_Allocator * a, size_t n, size_t sz) {
   return a->calloc_fn(a->ctx, n, sz);
 }
 
+/** Points, less one, that a gray table is resampled to at least. */
+#define GCOL_ICC_GRAY_LAB_STEPS 4095u
+
+/**
+ * Turn a gray TRC whose output is PCSLAB L* into one whose output is relative
+ * luminance, which is what a description and a transform hold.  ICC.1 F.2: the
+ * TRC gives the achromatic channel from 0 to 1, and that times the PCS white's
+ * values is the connection value, so L* = 100 kTRC(device), with a* = b* = 0,
+ * and Y = f^-1((L* + 16) / 116) as CIE 15 defines L*.
+ *
+ * A straight kTRC makes that CIE's own two-segment curve, which
+ * parametricCurveType function 3 states exactly.  Any other is tabulated, with
+ * every node of a sampled kTRC among the table's points.
+ */
+static GCOL_Result gray_lab_to_luminance(
+    const GCOL_Allocator * alloc, gcol_icc_curve_t * curve) {
+  if (curve->kind == GCOL_ICC_CURVE_IDENTITY) {
+    curve->kind = GCOL_ICC_CURVE_PARAMETRIC;
+    curve->para_function = 3u;
+    curve->para_count = 5u;
+    curve->para[0] = 3.0;
+    curve->para[1] = 100.0 / 116.0;
+    curve->para[2] = 16.0 / 116.0;
+    curve->para[3] = 100.0 * 27.0 / 24389.0;
+    curve->para[4] = 0.08;
+    return GCOL_OK;
+  }
+  size_t steps = GCOL_ICC_GRAY_LAB_STEPS;
+  if (curve->kind == GCOL_ICC_CURVE_SAMPLED) {
+    const size_t nodes = curve->sample_count - 1u;
+    steps = nodes >= steps ? nodes : nodes * ((steps + nodes - 1u) / nodes);
+  }
+  uint16_t * table =
+      (uint16_t *)gcol_alloc(alloc, steps + 1u, sizeof(uint16_t));
+  if (!table) {
+    return GCOL_ERR_OOM;
+  }
+  for (size_t i = 0; i <= steps; i++) {
+    double t = 0.0;
+    GCOL_Result r =
+        gcol_icc_curve_decode(curve, (double)i / (double)steps, &t);
+    if (r != GCOL_OK) {
+      alloc->free_fn(alloc->ctx, table);
+      return r;
+    }
+    const double L = 100.0 * t;
+    const double f = (L + 16.0) / 116.0;
+    double Y = L > 8.0 ? f * f * f : L * 27.0 / 24389.0;
+    Y = Y > 1.0 ? 1.0 : (Y > 0.0 ? Y : 0.0);
+    table[i] = (uint16_t)(Y * 65535.0 + 0.5);
+  }
+  gcol_icc_curve_clear(curve, alloc);
+  curve->kind = GCOL_ICC_CURVE_SAMPLED;
+  curve->samples = table;
+  curve->sample_count = steps + 1u;
+  return GCOL_OK;
+}
+
 /* True when [offset, offset + length) lies inside size bytes.  Written without
  * the addition, which wraps where size_t is 32 bits. */
 static bool in_range(size_t size, uint32_t offset, uint32_t length) {
@@ -668,8 +726,9 @@ GCOL_API GCOL_Result gcol_icc_parse(const GCOL_Allocator * alloc,
     return GCOL_OK;
   }
 
-  if (pcs_lab) {
-    /* Lab PCS without a LUT: nothing else we handle. */
+  if (pcs_lab && prof->data_space != GCOL_ICC_SIG_GRAY) {
+    /* The three-component matrix model is defined on PCSXYZ alone (ICC.1
+     * 8.3.3, 8.4.3), so Lab without a table states no transform. */
     gcol_icc_free(prof);
     return GCOL_ERR_UNSUPPORTED;
   }
@@ -719,6 +778,9 @@ GCOL_API GCOL_Result gcol_icc_parse(const GCOL_Allocator * alloc,
         need_tag(p, size, tag_count, GCOL_ICC_SIG_KTRC, &off, &tsz);
     if (rr == GCOL_OK) {
       rr = read_trc_tag(alloc, &lim, p, size, off, tsz, &prof->trc_k);
+    }
+    if (rr == GCOL_OK && pcs_lab) {
+      rr = gray_lab_to_luminance(&prof->alloc, &prof->trc_k);
     }
     if (rr != GCOL_OK) {
       gcol_icc_free(prof);

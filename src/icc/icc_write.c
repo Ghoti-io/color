@@ -40,9 +40,10 @@
  * (ICC.1 Annex E), for any gamut the maths accepts, and the adaptation is
  * recorded in chad, so a reader recovers the native primaries and white.
  *
- * PQ and HLG are not curves a profile can name: the TRC is a 4096-entry table
- * of the published function (for PQ, as a fraction of 10000 cd/m^2) and cicp
- * states which function it is.
+ * PQ, HLG, the logarithmic curves and BT.1361 are not curves a profile can
+ * name: the TRC is a 4096-entry table of the published function over [0, 1]
+ * (for PQ, as a fraction of 10000 cd/m^2) and cicp states which function it
+ * is.
  */
 
 #include "icc_internal.h"
@@ -299,6 +300,9 @@ static GCOL_Result add_curve(gcol_icc_build_t * b, const char * sig,
   }
   case GCOL_TRANSFER_PQ:
   case GCOL_TRANSFER_HLG:
+  case GCOL_TRANSFER_LOG100:
+  case GCOL_TRANSFER_LOG316:
+  case GCOL_TRANSFER_BT1361:
     return add_table(b, sig, c, GCOL_ICC_TABLE_POINTS);
   case GCOL_TRANSFER_SAMPLED: {
     if (c->sample_count > GCOL_ICC_MAX_TABLE) {
@@ -379,6 +383,15 @@ static void describe(GCOL_Primaries named, bool gray,
   case GCOL_TRANSFER_HLG:
     curve = "HLG";
     break;
+  case GCOL_TRANSFER_LOG100:
+    curve = "log 100:1";
+    break;
+  case GCOL_TRANSFER_LOG316:
+    curve = "log 316:1";
+    break;
+  case GCOL_TRANSFER_BT1361:
+    curve = "BT.1361";
+    break;
   case GCOL_TRANSFER_SAMPLED:
     curve = "sampled curve";
     break;
@@ -396,41 +409,39 @@ static void describe(GCOL_Primaries named, bool gray,
   }
 }
 
-/** The H.273 TransferCharacteristics a profile names beside its table, or 0
- * where the TRC states the curve itself. */
-static unsigned cicp_transfer(const GCOL_Curve * c) {
-  if (c->transfer == GCOL_TRANSFER_PQ) {
-    return 16u;
+/** A curve no curveType or parametricCurveType names, written as a table. */
+static bool curve_is_named_table(const GCOL_Curve * c) {
+  switch (c->transfer) {
+  case GCOL_TRANSFER_PQ:
+  case GCOL_TRANSFER_HLG:
+  case GCOL_TRANSFER_LOG100:
+  case GCOL_TRANSFER_LOG316:
+  case GCOL_TRANSFER_BT1361:
+    return true;
+  default:
+    return false;
   }
-  if (c->transfer == GCOL_TRANSFER_HLG) {
-    return 18u;
-  }
-  if (c->transfer == GCOL_TRANSFER_PARAMETRIC) {
-    GCOL_Color_Info bt709;
-    gcol_color_info_default(&bt709);
-    (void)gcol_cicp_to_color_info(2u, 1u, &bt709);
-    for (int i = 0; i < GCOL_TRANSFER_PARAM_COUNT; i++) {
-      if (gmath_fabs(c->transfer_params[i] - bt709.transfer_params[i]) >
-          1.0 / 65536.0) {
-        return 0u;
-      }
-    }
-    return 1u;
-  }
-  return 0u;
 }
 
-static unsigned cicp_primaries(GCOL_Primaries named) {
-  switch (named) {
-  case GCOL_PRIMARIES_SRGB:
-    return 1u;
-  case GCOL_PRIMARIES_BT2020:
-    return 9u;
-  case GCOL_PRIMARIES_DISPLAY_P3:
-    return 12u;
-  default:
-    return 2u; /* Unspecified: the colorants say. */
+/** The cicp tag for @p info, whose channels share @p c: the code points a
+ * profile states beside a table, or beside BT.709's curve.  False where the
+ * TRC states the curve itself. */
+static bool cicp_for(const GCOL_Color_Info * info, const GCOL_Curve * c,
+    unsigned * primaries, unsigned * transfer) {
+  GCOL_Color_Info stated = *info;
+  stated.primaries_stated = false;
+  stated.white_stated = false;
+  if (!gcol_color_info_to_cicp(&stated, primaries, transfer) ||
+      !(curve_is_named_table(c) || *transfer == 1u)) {
+    return false;
   }
+  stated = *info;
+  stated.transfer = GCOL_TRANSFER_UNKNOWN;
+  unsigned unused = 0u;
+  if (!gcol_color_info_to_cicp(&stated, primaries, &unused)) {
+    *primaries = 2u; /* Unspecified: the colorants say. */
+  }
+  return true;
 }
 
 /** Lay the tags out after the table, sharing identical data. */
@@ -650,16 +661,14 @@ static GCOL_Result add_tags(gcol_icc_build_t * b,
     const double lumi[3] = {0.0, plan->luminance, 0.0};
     r = add_xyz(b, "lumi", lumi);
   }
-  if (r == GCOL_OK && v4 && !gray &&
-      gcol_curve_equal(&plan->curve[0], &plan->curve[1]) &&
-      gcol_curve_equal(&plan->curve[0], &plan->curve[2])) {
-    const unsigned transfer = cicp_transfer(&plan->curve[0]);
-    if (transfer) {
+  if (r == GCOL_OK && v4 && !gray) {
+    unsigned primaries = 0u, transfer = 0u;
+    if (cicp_for(info, &plan->curve[0], &primaries, &transfer)) {
       unsigned char * p = add_tag(b, "cicp", "cicp", 12u);
       if (!p) {
         return GCOL_ERR_OOM;
       }
-      p[8] = (unsigned char)cicp_primaries(plan->named);
+      p[8] = (unsigned char)primaries;
       p[9] = (unsigned char)transfer;
       p[10] = 0u; /* RGB: no matrix. */
       p[11] = 1u; /* Full range. */
@@ -697,10 +706,9 @@ GCOL_API GCOL_Result gcol_icc_write(const GCOL_Allocator * alloc,
   for (unsigned i = 0; i < plan.channels; i++) {
     const GCOL_Curve * c = &plan.curve[i];
     if (!curve_is_v2_exact(c) &&
-        /* A table is all v4 could add for PQ or HLG without cicp, which is
-         * for RGB alone. */
-        !(gray && (c->transfer == GCOL_TRANSFER_PQ ||
-                      c->transfer == GCOL_TRANSFER_HLG))) {
+        /* A table is all v4 could add for a curve only cicp names, and cicp
+         * is for RGB alone. */
+        !(gray && curve_is_named_table(c))) {
       v4 = true;
     }
   }

@@ -11,6 +11,7 @@ there with `generate.py`). LUT/CMYK fixtures are produced here by
 | `displayp3_g22.icc` | Display P3, gamma 2.2 |
 | `srgb_sampled_trc.icc` | sRGB primaries, 1024-point curve |
 | `gray_g22.icc` | grayscale, gamma 2.2 |
+| `gray_lab.icc`, `gray_lab_g18.icc`, `gray_lab_table.icc` | grayscale with a Lab PCS: kTRC gives L* |
 | `swap_rg.icc` | sRGB red/green exchanged, linear — phase-2 gate |
 | `cmyk_mft2.icc` | CMYK AToB1/0/2 + BToA1 (grid=5) — polarity / intent / round-trip |
 | `cmyk_abs.icc` | CMYK AToB1 with non-D50 wtpt + bkpt — absolute intent / BPC |

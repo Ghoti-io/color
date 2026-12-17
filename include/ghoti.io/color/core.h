@@ -97,7 +97,7 @@ GCOL_API unsigned gcol_version_number(void);
 /** Default ::GCOL_Limits.profile_bytes: 16 MiB. */
 #define GCOL_LIMITS_DEFAULT_PROFILE_BYTES (16u * 1024u * 1024u)
 
-/** Default ::GCOL_Limits.lut_grid (phase 3; enforced when LUTs land). */
+/** Default ::GCOL_Limits.lut_grid. */
 #define GCOL_LIMITS_DEFAULT_LUT_GRID 256u
 
 /**
@@ -111,7 +111,7 @@ typedef struct GCOL_Limits {
   size_t tag_count;     ///< Max entries in the tag table.
   size_t curve_samples; ///< Max samples in one curv/para tag.
   size_t profile_bytes; ///< Max profile size in bytes.
-  size_t lut_grid;      ///< Max LUT grid points per axis (phase 3).
+  size_t lut_grid;      ///< Max LUT grid points per axis.
   uint8_t _reserved[16]; ///< Reserved; zero.
 } GCOL_Limits;
 

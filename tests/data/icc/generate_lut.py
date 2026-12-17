@@ -27,6 +27,10 @@ Profiles
   (function 0, gamma 2.2) and identity B curves; no CLUT. Exercises the
   parametric path without needing a CLUT.
 
+* ``gray_lab.icc``, ``gray_lab_g18.icc``, ``gray_lab_table.icc`` — grayTRC
+  profiles with a Lab PCS, whose curve gives L* (ICC.1 F.2): a straight curve,
+  a 1.8 power and a 17-point table.
+
 Independence of oracles
 -----------------------
 These bytes are generated without asking littleCMS or ArgyllCMS. Optional
@@ -429,6 +433,26 @@ def tag_curv_identity() -> bytes:
     return b"curv" + b"\0" * 4 + struct.pack(">I", 0)
 
 
+def tag_curv_gray(entries) -> bytes:
+    return (b"curv" + b"\0" * 4 + struct.pack(">I", len(entries))
+            + b"".join(struct.pack(">H", e) for e in entries))
+
+
+def gray_lab(name: str, curve: bytes) -> bytes:
+    return build_profile(
+        b"GRAY",
+        [
+            (b"desc", tag_desc(name)),
+            (b"cprt", tag_text("No copyright, use freely.")),
+            (b"wtpt", tag_xyz(D50_XYZ)),
+            (b"kTRC", curve),
+        ],
+        name,
+        profile_class=b"mntr",
+        pcs=b"Lab ",
+    )
+
+
 def tag_para_gamma(g: float) -> bytes:
     """parametricCurveType function 0: Y = X^g."""
     return b"para" + b"\0" * 4 + struct.pack(">HH", 0, 0) + s15f16(g)
@@ -639,6 +663,17 @@ def main() -> None:
     )
     with open(os.path.join(OUT, "rgb_full.icc"), "wb") as f:
         f.write(full)
+
+    # u8Fixed8 1.8, and a table that is neither straight nor a power.
+    table = [int(round(65535 * (i / 16.0) ** 2 * (3 - 2 * i / 16.0)))
+             for i in range(17)]
+    for filename, curve in (
+            ("gray_lab.icc", tag_curv_gray([])),
+            ("gray_lab_g18.icc", tag_curv_gray([0x01CD])),
+            ("gray_lab_table.icc", tag_curv_gray(table))):
+        with open(os.path.join(OUT, filename), "wb") as f:
+            f.write(gray_lab("Ghoti test " + filename[:-4], curve))
+        print("wrote %s" % filename)
 
     print("wrote cmyk_mft2.icc (%d bytes)" % len(cmyk))
     print("wrote cmyk_abs.icc (%d bytes)" % len(cmyk_abs))

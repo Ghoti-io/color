@@ -53,9 +53,11 @@ typedef enum {
 /**
  * @brief Build the 3x3 that maps linear RGB in @p g to CIE XYZ.
  *
- * Requires three primaries and a white point, each finite with y != 0; y may
- * be negative, as ACES AP0's blue primary is. A half-stated gamut is refused
- * rather than completed with an invented white.
+ * Requires three primaries and a white point, each finite.  A primary's y may
+ * be negative, as ACES AP0's blue is, or 0, as CIE X and Z are (H.273
+ * ColourPrimaries 10); the white's y may not be 0, since the matrix scales it
+ * to Y = 1. A half-stated gamut is refused rather than completed with an
+ * invented white.
  * ::GCOL_ERR_UNSUPPORTED also covers collinear primaries and a white point
  * on the line through two of them, where no usable matrix exists.
  *
@@ -92,8 +94,11 @@ GCOL_API GCOL_Result gcol_chromatic_adapt(GCOL_Chromaticity from,
  * symmetry about the value at zero, f(-x) = 2 f(0) - f(x), which for sRGB
  * and a power curve is the sign-mirrored extension of IEC 61966-2-1 (sYCC),
  * IEC 61966-2-4 and CSS Color 4.  A parametric curve that starts with a flat
- * segment is evaluated as written.  PQ, HLG and sampled curves are defined on
- * [0, 1] and clip; BT.1886 follows its max(V + b, 0).
+ * segment is evaluated as written.  PQ, HLG, the logarithmic curves and
+ * sampled curves are defined on [0, 1] and clip; BT.1886 follows its
+ * max(V + b, 0); BT.1361 states its own segment below zero and is not
+ * mirrored.  A logarithmic curve's encoded 0 stands for every value under its
+ * floor and decodes as 0.
  *
  * A description with GCOL_TRANSFER_PER_CHANNEL has no single curve and gives
  * NaN; use ::gcol_transfer_decode_channel.

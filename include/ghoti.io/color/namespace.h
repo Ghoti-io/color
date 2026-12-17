@@ -71,6 +71,7 @@
 #define gcol_transfer_decode_channel GHOTIIO_COLOR(gcol_transfer_decode_channel)
 #define gcol_transfer_encode_channel GHOTIIO_COLOR(gcol_transfer_encode_channel)
 #define gcol_cicp_to_color_info GHOTIIO_COLOR(gcol_cicp_to_color_info)
+#define gcol_color_info_to_cicp GHOTIIO_COLOR(gcol_color_info_to_cicp)
 #define gcol_icc_write GHOTIIO_COLOR(gcol_icc_write)
 #define gcol_icc_cicp GHOTIIO_COLOR(gcol_icc_cicp)
 #define gcol_icc_bytes_free GHOTIIO_COLOR(gcol_icc_bytes_free)

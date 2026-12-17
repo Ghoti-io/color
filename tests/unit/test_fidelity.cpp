@@ -243,6 +243,38 @@ TEST(IccWrite, EveryTransferReadsBackAsAsked) {
   }
 }
 
+// The curves only cicp names are tables, and are read back as themselves.
+TEST(IccWrite, CicpNamesTheTabulatedCurves) {
+  const struct {
+    unsigned code;
+    GCOL_Transfer transfer;
+  } cases[] = {{9u, GCOL_TRANSFER_LOG100}, {10u, GCOL_TRANSFER_LOG316},
+      {12u, GCOL_TRANSFER_BT1361}};
+  for (const auto & c : cases) {
+    GCOL_Color_Info want;
+    gcol_color_info_default(&want);
+    ASSERT_TRUE(gcol_cicp_to_color_info(5u, c.code, &want));
+    const Bytes b = write(want);
+    const Profile p(b);
+    uint8_t cicp[4] = {0, 0, 0, 0};
+    ASSERT_EQ(gcol_icc_cicp(p.p, cicp), GCOL_OK) << c.code;
+    EXPECT_EQ(cicp[0], 5);
+    EXPECT_EQ(cicp[1], c.code);
+    EXPECT_EQ(p.info().transfer, c.transfer) << c.code;
+    /* A gray profile has no cicp, and keeps the table. */
+    const Bytes gray = write(want, GCOL_ICC_WRITE_GRAY);
+    EXPECT_EQ(be32(gray, 8), 0x02100000u) << c.code;
+    EXPECT_EQ(Profile(gray).info().transfer, GCOL_TRANSFER_SAMPLED) << c.code;
+  }
+  /* A gamut no code point names is "unspecified" beside a named curve. */
+  GCOL_Color_Info adobe = rgb(GCOL_PRIMARIES_ADOBE_RGB, GCOL_TRANSFER_PQ);
+  const Profile p(write(adobe));
+  uint8_t cicp[4] = {0, 0, 0, 0};
+  ASSERT_EQ(gcol_icc_cicp(p.p, cicp), GCOL_OK);
+  EXPECT_EQ(cicp[0], 2);
+  EXPECT_EQ(cicp[1], 16);
+}
+
 TEST(IccWrite, CicpNamesHdrAndBt709) {
   const Profile pq(write(rgb(GCOL_PRIMARIES_BT2020, GCOL_TRANSFER_PQ)));
   uint8_t cicp[4] = {0, 0, 0, 0};

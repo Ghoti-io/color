@@ -61,11 +61,11 @@ typedef struct GCOL_ICC_Profile GCOL_ICC_Profile;
 /**
  * @brief Parse an ICC profile from @p bytes.
  *
- * Enforces ::GCOL_Limits (tag count, curve samples, profile size). Matrix/TRC
- * RGB and grayscale profiles are accepted; others return
- * ::GCOL_ERR_UNSUPPORTED after a successful header/tag-table parse only when
- * the class or colour space is known but not yet handled - a truncated or
- * contradictory tag table is ::GCOL_ERR_CORRUPT.
+ * Enforces ::GCOL_Limits.  Read: RGB matrix/TRC profiles (PCSXYZ), grayscale
+ * grayTRC profiles (PCSXYZ or PCSLAB), and profiles with AToB or BToA tables
+ * of type mft1, mft2, mAB or mBA.  A profile with none of these is
+ * ::GCOL_ERR_UNSUPPORTED; a truncated or contradictory one is
+ * ::GCOL_ERR_CORRUPT.
  *
  * @param alloc Allocator for the returned object, or NULL for the default.
  * @param limits Caps, or NULL for defaults.
@@ -122,9 +122,8 @@ GCOL_API bool gcol_icc_is_matrix_trc(const GCOL_ICC_Profile * profile);
 /**
  * @brief ICC profile ID (MD5 with flags, intent, and ID fields zeroed).
  *
- * Writes 16 bytes. All-zero means the profile did not carry a computed ID
- * and this library left the field unpopulated in a write; a parse always
- * recomputes it.
+ * Writes 16 bytes: the ID computed from the profile's bytes when it was
+ * parsed, whatever its header's ID field holds.
  */
 GCOL_API GCOL_Result gcol_icc_profile_id(
     const GCOL_ICC_Profile * profile, unsigned char out[16]);
@@ -136,6 +135,10 @@ GCOL_API GCOL_Result gcol_icc_profile_id(
  * grayscale ones fill the white and transfer.  LUT profiles and other classes
  * return ::GCOL_ERR_UNSUPPORTED.
  *
+ * - A gray profile's PCS may be XYZ or Lab.  With Lab its kTRC gives L*
+ *   (ICC.1 F.2), and the transfer reported is the device-to-luminance curve
+ *   that follows: a parametric one for a straight kTRC, else a table of at
+ *   least 4096 entries.
  * - Each channel keeps its own curve: three equal curves give the common
  *   transfer, anything else ::GCOL_TRANSFER_PER_CHANNEL.
  * - A table or parametric curve that is sRGB to within its own rounding is
@@ -200,9 +203,10 @@ GCOL_API GCOL_Result gcol_icc_cicp(
  *
  * The version is 2.1 where that states the curve exactly (linear, a gamma
  * that is a multiple of 1/256, sRGB, a sampled table) and 4.4 otherwise
- * (parametric, BT.1886, other gammas, PQ, HLG).  PQ and HLG are written as a
- * 4096-entry table with a cicp tag naming the function; the PQ table is a
- * fraction of 10000 cd/m^2.
+ * (parametric, BT.1886, other gammas, PQ, HLG, logarithmic, BT.1361).  The
+ * last five are written as a 4096-entry table over [0, 1] with a cicp tag
+ * naming the function (an RGB profile only); the PQ table is a fraction of
+ * 10000 cd/m^2.
  *
  * @param alloc Allocator for the returned buffer, or NULL for the default.
  * @param info The colour model to state.

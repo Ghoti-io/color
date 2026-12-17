@@ -25,8 +25,9 @@
  *
  * sRGB uses the piecewise IEC 61966-2.1 form (not a pure 2.2 power). PQ is
  * ST 2084; HLG is BT.2100's OETF/inverse. Parametric uses the type-4 form
- * stored in transfer_params.  Sampled tables follow ICC.1's curveType and its
- * Annex F.1 inversion rules.
+ * stored in transfer_params.  The logarithmic and BT.1361 curves are H.273
+ * Table 3's.  Sampled tables follow ICC.1's curveType and its Annex F.1
+ * inversion rules.
  */
 
 #include <ghoti.io/color/macros.h>
@@ -283,12 +284,59 @@ static double bt1886_encode(double L, double black_level) {
   return (v - B) / (1.0 - B);
 }
 
+/* H.273 Table 3, values 9 and 10: V = 1 + log10(L) / decades above the floor
+ * 10^-decades, and 0 below it.  V = 0 stands for every L under the floor and
+ * decodes as black. */
+static double log_decode(double e, double decades) {
+  e = clamp01(e);
+  return e > 0.0 ? gmath_pow(10.0, (e - 1.0) * decades) : 0.0;
+}
+
+static double log_encode(double L, double decades) {
+  L = clamp01(L);
+  if (!(L >= gmath_pow(10.0, -decades))) {
+    return 0.0;
+  }
+  return 1.0 + gmath_log10(L) / decades;
+}
+
+/* BT.1361 extended colour gamut (H.273 Table 3, value 12): BT.709's curve
+ * above zero and, below -beta/4, a quarter-scale mirror of it.  Gamma = beta/4
+ * is where the lower segment meets the linear one. */
+static const double gcol_1361_alpha = 1.099296826809442;
+static const double gcol_1361_beta = 0.018053968510807;
+
+static double bt1361_decode(double e) {
+  const double a = gcol_1361_alpha;
+  if (e >= 4.5 * gcol_1361_beta) {
+    return gmath_pow((e + a - 1.0) / a, 1.0 / 0.45);
+  }
+  if (e >= -4.5 * gcol_1361_beta / 4.0) {
+    return e / 4.5;
+  }
+  return -gmath_pow((-4.0 * e + a - 1.0) / a, 1.0 / 0.45) / 4.0;
+}
+
+static double bt1361_encode(double L) {
+  const double a = gcol_1361_alpha;
+  if (L >= gcol_1361_beta) {
+    return a * gmath_pow(L, 0.45) - (a - 1.0);
+  }
+  if (L >= -gcol_1361_beta / 4.0) {
+    return 4.5 * L;
+  }
+  return -(a * gmath_pow(-4.0 * L, 0.45) - (a - 1.0)) / 4.0;
+}
+
 bool gcol_curve_is_valid(const GCOL_Curve * c) {
   switch (c->transfer) {
   case GCOL_TRANSFER_LINEAR:
   case GCOL_TRANSFER_SRGB:
   case GCOL_TRANSFER_PQ:
   case GCOL_TRANSFER_HLG:
+  case GCOL_TRANSFER_LOG100:
+  case GCOL_TRANSFER_LOG316:
+  case GCOL_TRANSFER_BT1361:
     return true;
   case GCOL_TRANSFER_GAMMA:
     return c->gamma_value > 0.0 && gcol_finite(c->gamma_value);
@@ -380,6 +428,12 @@ double gcol_curve_eval_decode(
     return pq_decode(e);
   case GCOL_TRANSFER_HLG:
     return hlg_decode(e);
+  case GCOL_TRANSFER_LOG100:
+    return log_decode(e, 2.0);
+  case GCOL_TRANSFER_LOG316:
+    return log_decode(e, 2.5);
+  case GCOL_TRANSFER_BT1361:
+    return bt1361_decode(e);
   case GCOL_TRANSFER_SAMPLED:
     return table_decode(c->samples, c->sample_count, e);
   default:
@@ -415,6 +469,12 @@ double gcol_curve_eval_encode(
     return pq_encode(L);
   case GCOL_TRANSFER_HLG:
     return hlg_encode(L);
+  case GCOL_TRANSFER_LOG100:
+    return log_encode(L, 2.0);
+  case GCOL_TRANSFER_LOG316:
+    return log_encode(L, 2.5);
+  case GCOL_TRANSFER_BT1361:
+    return bt1361_encode(L);
   case GCOL_TRANSFER_SAMPLED:
     return table_invert(c->samples, c->sample_count, L);
   default:

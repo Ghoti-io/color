@@ -27,9 +27,9 @@
  * may be shared across threads. Creation itself is not synchronised. A
  * caller-supplied allocator must be safe for concurrent use if creation races.
  *
- * Writing an 8-bit sample rounds to nearest; widening from an
- * integer sample to float does not need a rounding rule. Values outside the
- * unit interval are clipped before encoding unless absolute HDR keeps them.
+ * Writing an 8-bit sample rounds to nearest, and 8-bit output is clipped to
+ * the unit interval.  Float output is clipped only with
+ * ::GCOL_TRANSFORM_CLIP.
  *
  * Perceptual and saturation intents have no specification of their own.
  * When an ICC profile carries an A2B0/B2A0 (perceptual) or A2B2/B2A2

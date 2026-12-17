@@ -23,8 +23,8 @@
  *
  * Colour description: gamut, transfer, reference, and sample scale.
  *
- * This library describes colour and, in later phases, transforms it.
- * libs/image fills these fields from file bytes and does not transform.
+ * A description says what a file or a caller stated; transform.h converts
+ * between descriptions.
  */
 
 #ifndef GHOTI_IO_GCOL_COLOR_H
@@ -128,6 +128,16 @@ typedef enum {
    * gcol_color_info_curve() or gcol_transfer_decode_channel().
    */
   GCOL_TRANSFER_PER_CHANNEL,
+  /** H.273 TransferCharacteristics 9, logarithmic over 100:1:
+   * V = 1 + log10(L) / 2 for L >= 0.01, else 0. */
+  GCOL_TRANSFER_LOG100,
+  /** H.273 TransferCharacteristics 10, logarithmic over 100 sqrt(10):1:
+   * V = 1 + log10(L) / 2.5 for L >= sqrt(10) / 1000, else 0. */
+  GCOL_TRANSFER_LOG316,
+  /** ITU-R BT.1361's extended colour gamut curve (H.273
+   * TransferCharacteristics 12): BT.709's from 0 up to 1.33, and a segment of
+   * its own down to -0.25. */
+  GCOL_TRANSFER_BT1361,
   GCOL_TRANSFER_COUNT
 } GCOL_Transfer;
 
@@ -227,7 +237,7 @@ typedef struct {
 } GCOL_Curve;
 
 /**
- * @brief Color info attached to raster (spec §4.2).
+ * @brief A colour description.
  *
  * This structure *describes* colour and never converts it.  A field left at
  * its default means the file said nothing, which is different from the file
@@ -286,20 +296,20 @@ typedef struct {
    *
    * BMP's PROFILE_LINKED states a file path instead of a profile.  The path is
    * reported and never opened: following a path an image file names is acting
-   * on data, and is the shape of a directory traversal.  A caller who wants
-   * the profile supplies GIMG_Load_Options.icc_resolver, which is the only
-   * place that knows where the image came from and what it is willing to read.
+   * on data, and is the shape of a directory traversal.  Reading it is for the
+   * caller, who knows where the image came from and what it is willing to
+   * open.
    *
    * These are bytes as the file stored them, NUL-terminated, in whatever
    * encoding the writer used - bmpsuite's own case is a Windows path holding a
    * byte that is not ASCII and names no stated codepage - so treat this as a
    * path to show a user or hand to a resolver, not as UTF-8.
    *
-   * Set only when the profile was not resolved; when a resolver supplied one,
-   * icc_bytes carries it and this stays NULL. */
+   * Set only when the profile was not supplied; with one, icc_bytes carries it
+   * and this stays NULL. */
   const char * icc_linked_path;
-  GCOL_CMYK_Polarity cmyk_polarity; ///< Interpretation of CMYK channels; use
-                                    ///< when raster format is GIMG_PIXEL_CMYK8.
+  /** What stored ink values mean; see GCOL_CMYK_Polarity. */
+  GCOL_CMYK_Polarity cmyk_polarity;
   /**
    * The table when @a transfer is GCOL_TRANSFER_SAMPLED.
    *

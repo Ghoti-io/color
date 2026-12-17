@@ -9,6 +9,7 @@
 #include "test_helpers.h"
 
 #include <ghoti.io/color/icc.h>
+#include <ghoti.io/color/math.h>
 #include <ghoti.io/color/transform.h>
 
 #include <cmath>
@@ -150,6 +151,54 @@ TEST(IccToColorInfo, GrayRecoversTransferOnly) {
   EXPECT_EQ(info.transfer, GCOL_TRANSFER_GAMMA);
   EXPECT_NEAR(info.gamma_value, 2.2, 1.0 / 256.0);
   gcol_icc_free(p);
+}
+
+// ICC.1 F.2 with a Lab PCS: the kTRC gives L*/100, so the luminance is CIE's
+// inverse of L*.  littleCMS agrees case by case in make check-lcms.
+TEST(IccToColorInfo, GrayWithALabPcs) {
+  const auto luminance = [](double t) {
+    const double L = 100.0 * t;
+    const double f = (L + 16.0) / 116.0;
+    return L > 8.0 ? f * f * f : L * 27.0 / 24389.0;
+  };
+  struct Case {
+    const char * file;
+    GCOL_Transfer transfer;
+    double tolerance;
+  };
+  const Case cases[] = {
+      {"gray_lab.icc", GCOL_TRANSFER_PARAMETRIC, 1e-12},
+      {"gray_lab_g18.icc", GCOL_TRANSFER_SAMPLED, 2e-5},
+      {"gray_lab_table.icc", GCOL_TRANSFER_SAMPLED, 2e-5},
+  };
+  for (const Case & c : cases) {
+    GCOL_ICC_Profile * p = parse_named(c.file);
+    ASSERT_NE(p, nullptr) << c.file;
+    EXPECT_TRUE(gcol_icc_is_matrix_trc(p)) << c.file;
+    GCOL_Color_Info info;
+    ASSERT_EQ(gcol_icc_to_color_info(p, &info), GCOL_OK) << c.file;
+    EXPECT_FALSE(info.primaries_stated) << c.file;
+    EXPECT_TRUE(info.white_stated) << c.file;
+    ASSERT_EQ(info.transfer, c.transfer) << c.file;
+    for (int i = 0; i <= 16; i++) {
+      const double x = i / 16.0;
+      double t = x; // gray_lab.icc's curve.
+      if (std::strcmp(c.file, "gray_lab_g18.icc") == 0) {
+        t = std::pow(x, 0x01CD / 256.0);
+      }
+      else if (std::strcmp(c.file, "gray_lab_table.icc") == 0) {
+        // The generator's nodes, at which the table is exact.
+        t = std::round(65535.0 * x * x * (3.0 - 2.0 * x)) / 65535.0;
+      }
+      EXPECT_NEAR(gcol_transfer_decode(&info, x), luminance(t), c.tolerance)
+          << c.file << " " << i;
+    }
+    // And the way back, which a gray destination takes.
+    EXPECT_NEAR(gcol_transfer_decode(&info, gcol_transfer_encode(&info, 0.18)),
+        0.18, 5e-5)
+        << c.file;
+    gcol_icc_free(p);
+  }
 }
 
 TEST(IccToColorInfo, SwapRgDoesNotIdentifyAsSrgb) {

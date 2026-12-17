@@ -44,6 +44,7 @@
 #include <string.h>
 
 #include <ghoti.io/color/icc.h>
+#include <ghoti.io/color/math.h>
 
 #include "icc_internal.h"
 #include "icc_lut.h"
@@ -141,6 +142,27 @@ int main(int argc, char ** argv) {
   int nvals = argc - 2;
   for (int i = 0; i < nvals; i++) {
     device[i] = strtod(argv[2 + i], NULL);
+  }
+
+  if (profile->has_gray_trc && !gcol_icc_has_lut(profile)) {
+    /* ICC.1 F.2: the TRC scales the PCS white.  Backwards takes XYZ and reads
+     * its luminance. */
+    GCOL_Curve curve;
+    if (gcol_icc_curve_describe(&profile->trc_k, &curve) != GCOL_OK ||
+        nvals < (backwards ? 3 : 1)) {
+      fprintf(stderr, "gcol_icc_lookup: no gray answer\n");
+      gcol_icc_free(profile);
+      return 1;
+    }
+    if (backwards) {
+      printf("%.10f\n", gcol_curve_encode(&curve, device[1]));
+    }
+    else {
+      const double y = gcol_curve_decode(&curve, device[0]);
+      printf("%.10f %.10f %.10f\n", 0.9642 * y, y, 0.8249 * y);
+    }
+    gcol_icc_free(profile);
+    return 0;
   }
 
   if (backwards) {

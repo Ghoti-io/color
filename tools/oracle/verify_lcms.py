@@ -62,6 +62,17 @@ CASES = [
     ("rgb_lab_mft2.icc", (0.0, 0.0, 0.0)),
     ("rgb_lab_mft2.icc", (1.0, 0.0, 0.0)),
     ("rgb_lab_mft2.icc", (1.0, 1.0, 1.0)),
+    # Gray, XYZ PCS and Lab PCS (kTRC gives L*), straight, power and table;
+    # 0.05 is on CIE's linear segment.
+    ("gray_g22.icc", (0.5,)),
+    ("gray_lab.icc", (0.0,)),
+    ("gray_lab.icc", (0.05,)),
+    ("gray_lab.icc", (0.5,)),
+    ("gray_lab.icc", (1.0,)),
+    ("gray_lab_g18.icc", (0.1,)),
+    ("gray_lab_g18.icc", (0.6,)),
+    ("gray_lab_table.icc", (0.2,)),
+    ("gray_lab_table.icc", (0.75,)),
 ]
 
 # PCS -> device (BToA), the input being XYZ.
@@ -73,6 +84,8 @@ BACKWARD = [
     ("rgb_lab_mft2.icc", (0.5, 0.5, 0.4)),
     ("cmyk_mft2.icc", (0.3, 0.3, 0.2)),
     ("cmyk_mft2.icc", (0.6, 0.62, 0.5)),
+    ("gray_lab.icc", (0.1736, 0.18, 0.1485)),
+    ("gray_lab_table.icc", (0.4821, 0.5, 0.41245)),
 ]
 
 
