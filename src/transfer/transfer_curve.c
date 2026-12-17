@@ -33,10 +33,12 @@
 #include <ghoti.io/color/math.h>
 
 #include <float.h>
+#include <ghoti.io/math/basic.h>
+#include <ghoti.io/math/elementary.h>
 #include <math.h>
 
 /* Not isfinite: the Windows headers' macro converts its argument to float on one path, which -Wfloat-conversion refuses. */
-#define gcol_finite(x) (fabs((double) (x)) <= DBL_MAX)
+#define gcol_finite(x) (gmath_fabs((double) (x)) <= DBL_MAX)
 
 /* ST 2084 constants. */
 static const double gcol_pq_m1 = 2610.0 / 16384.0;
@@ -64,34 +66,34 @@ static double srgb_decode(double e) {
   if (e <= 0.04045) {
     return e / 12.92;
   }
-  return pow((e + 0.055) / 1.055, 2.4);
+  return gmath_pow((e + 0.055) / 1.055, 2.4);
 }
 
 static double srgb_encode(double L) {
   if (L <= 0.0031308) {
     return L * 12.92;
   }
-  return 1.055 * pow(L, 1.0 / 2.4) - 0.055;
+  return 1.055 * gmath_pow(L, 1.0 / 2.4) - 0.055;
 }
 
 static double pq_decode(double e) {
   /* EOTF: encoded in [0,1] → normalised linear [0,1] of 10000 cd/m^2. */
   e = clamp01(e);
-  const double ep = pow(e, 1.0 / gcol_pq_m2);
-  const double num = fmax(ep - gcol_pq_c1, 0.0);
+  const double ep = gmath_pow(e, 1.0 / gcol_pq_m2);
+  const double num = gmath_fmax(ep - gcol_pq_c1, 0.0);
   const double den = gcol_pq_c2 - gcol_pq_c3 * ep;
   if (!(den > 0.0)) {
     return 0.0;
   }
-  return pow(num / den, 1.0 / gcol_pq_m1);
+  return gmath_pow(num / den, 1.0 / gcol_pq_m1);
 }
 
 static double pq_encode(double L) {
   L = clamp01(L);
-  const double Lm = pow(L, gcol_pq_m1);
+  const double Lm = gmath_pow(L, gcol_pq_m1);
   const double num = gcol_pq_c1 + gcol_pq_c2 * Lm;
   const double den = 1.0 + gcol_pq_c3 * Lm;
-  return pow(num / den, gcol_pq_m2);
+  return gmath_pow(num / den, gcol_pq_m2);
 }
 
 static double hlg_decode(double e) {
@@ -100,15 +102,15 @@ static double hlg_decode(double e) {
   if (e <= 0.5) {
     return (e * e) / 3.0;
   }
-  return (exp((e - gcol_hlg_c) / gcol_hlg_a) + gcol_hlg_b) / 12.0;
+  return (gmath_exp((e - gcol_hlg_c) / gcol_hlg_a) + gcol_hlg_b) / 12.0;
 }
 
 static double hlg_encode(double L) {
-  L = fmax(L, 0.0);
+  L = gmath_fmax(L, 0.0);
   if (L <= 1.0 / 12.0) {
-    return sqrt(3.0 * L);
+    return gmath_sqrt(3.0 * L);
   }
-  return gcol_hlg_a * log(12.0 * L - gcol_hlg_b) + gcol_hlg_c;
+  return gcol_hlg_a * gmath_log(12.0 * L - gcol_hlg_b) + gcol_hlg_c;
 }
 
 static double parametric_decode(const double p[GCOL_TRANSFER_PARAM_COUNT],
@@ -118,10 +120,10 @@ static double parametric_decode(const double p[GCOL_TRANSFER_PARAM_COUNT],
                f = p[6];
   if (X >= d) {
     const double t = a * X + b;
-    if (t < 0.0 && g != floor(g)) {
+    if (t < 0.0 && g != gmath_floor(g)) {
       return 0.0;
     }
-    return pow(t, g) + e;
+    return gmath_pow(t, g) + e;
   }
   return c * X + f;
 }
@@ -136,9 +138,9 @@ static double parametric_encode(const double p[GCOL_TRANSFER_PARAM_COUNT],
     if (!(a > 0.0) || !(g > 0.0)) {
       return Y;
     }
-    return (pow(Y - e, 1.0 / g) - b) / a;
+    return (gmath_pow(Y - e, 1.0 / g) - b) / a;
   }
-  if (!(fabs(c) > 1e-18)) {
+  if (!(gmath_fabs(c) > 1e-18)) {
     return Y;
   }
   return (Y - f) / c;
@@ -159,9 +161,9 @@ GCOL_API double gcol_transfer_decode(
       return encoded;
     }
     if (encoded < 0.0) {
-      return -pow(-encoded, info->gamma_value);
+      return -gmath_pow(-encoded, info->gamma_value);
     }
-    return pow(encoded, info->gamma_value);
+    return gmath_pow(encoded, info->gamma_value);
   case GCOL_TRANSFER_PARAMETRIC:
     return parametric_decode(info->transfer_params, encoded);
   case GCOL_TRANSFER_BT1886:
@@ -169,7 +171,7 @@ GCOL_API double gcol_transfer_decode(
     if (encoded < 0.0) {
       return 0.0;
     }
-    return pow(encoded, 2.4);
+    return gmath_pow(encoded, 2.4);
   case GCOL_TRANSFER_PQ:
     return pq_decode(encoded);
   case GCOL_TRANSFER_HLG:
@@ -194,16 +196,16 @@ GCOL_API double gcol_transfer_encode(
       return linear;
     }
     if (linear < 0.0) {
-      return -pow(-linear, 1.0 / info->gamma_value);
+      return -gmath_pow(-linear, 1.0 / info->gamma_value);
     }
-    return pow(linear, 1.0 / info->gamma_value);
+    return gmath_pow(linear, 1.0 / info->gamma_value);
   case GCOL_TRANSFER_PARAMETRIC:
     return parametric_encode(info->transfer_params, linear);
   case GCOL_TRANSFER_BT1886:
     if (linear < 0.0) {
       return 0.0;
     }
-    return pow(linear, 1.0 / 2.4);
+    return gmath_pow(linear, 1.0 / 2.4);
   case GCOL_TRANSFER_PQ:
     return pq_encode(linear);
   case GCOL_TRANSFER_HLG:

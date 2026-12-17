@@ -32,6 +32,8 @@
 
 #include <ghoti.io/color/math.h>
 
+#include <ghoti.io/math/basic.h>
+#include <ghoti.io/math/elementary.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -137,16 +139,16 @@ GCOL_API double gcol_logl16_to_y(uint16_t encoded) {
   if (le == 0u) {
     return 0.0;
   }
-  const double y = exp2(((double)le + 0.5) / 256.0 - 64.0);
+  const double y = gmath_exp2(((double)le + 0.5) / 256.0 - 64.0);
   return (encoded & 0x8000u) ? -y : y;
 }
 
 GCOL_API uint16_t gcol_y_to_logl16(double y) {
-  const double a = fabs(y);
+  const double a = gmath_fabs(y);
   if (!(a > 0.0)) {
     return 0u; // Zero and NaN.
   }
-  const double le = 256.0 * (log2(a) + 64.0);
+  const double le = 256.0 * (gmath_log2(a) + 64.0);
   unsigned code;
   if (!(le < 32767.0)) {
     code = 0x7fffu;
@@ -213,7 +215,7 @@ GCOL_API GCOL_Result gcol_logluv24_to_xyz(uint32_t encoded, double xyz[3]) {
   }
   const unsigned le = (encoded >> 14) & 0x3ffu;
   const unsigned index = encoded & 0x3fffu;
-  const double Y = le == 0u ? 0.0 : exp2(((double)le + 0.5) / 64.0 - 12.0);
+  const double Y = le == 0u ? 0.0 : gmath_exp2(((double)le + 0.5) / 64.0 - 12.0);
   double up = LOGLUV_U_NEUTRAL, vp = LOGLUV_V_NEUTRAL;
   if (index < GCOL_LOGLUV24_UV_CELLS) {
     // The last row whose first cell is at or before the index.
@@ -243,7 +245,7 @@ GCOL_API GCOL_Result gcol_xyz_to_logluv24(const double xyz[3], uint32_t * out) {
   unsigned le = 0u;
   const double Y = xyz[1];
   if (Y > 0.0) {
-    const double e = 64.0 * (log2(Y) + 12.0);
+    const double e = 64.0 * (gmath_log2(Y) + 12.0);
     le = !(e < 1023.0) ? 1023u : (e >= 1.0 ? (unsigned)e : 0u);
   }
   double up, vp;

@@ -28,6 +28,8 @@
 
 #include <ghoti.io/color/math.h>
 
+#include <ghoti.io/math/basic.h>
+#include <ghoti.io/math/elementary.h>
 #include <math.h>
 
 /* ST 2084 constants (same as transfer_curve.c). */
@@ -42,10 +44,10 @@ static double pq_oetf(double n) {
   if (n < 0.0) {
     n = 0.0;
   }
-  const double ym1 = pow(n, PQ_M1);
+  const double ym1 = gmath_pow(n, PQ_M1);
   const double num = PQ_C1 + PQ_C2 * ym1;
   const double den = 1.0 + PQ_C3 * ym1;
-  return pow(num / den, PQ_M2);
+  return gmath_pow(num / den, PQ_M2);
 }
 
 /** PQ EOTF: non-linear [0,1] → normalised linear of 10000 nits. */
@@ -56,7 +58,7 @@ static double pq_eotf(double e) {
   if (e > 1.0) {
     e = 1.0;
   }
-  const double ep = pow(e, 1.0 / PQ_M2);
+  const double ep = gmath_pow(e, 1.0 / PQ_M2);
   double num = ep - PQ_C1;
   if (num < 0.0) {
     num = 0.0;
@@ -65,7 +67,7 @@ static double pq_eotf(double e) {
   if (!(den > 0.0)) {
     return 0.0;
   }
-  return pow(num / den, 1.0 / PQ_M1);
+  return gmath_pow(num / den, 1.0 / PQ_M1);
 }
 
 GCOL_API double gcol_tone_map_pq_eetf(double nits_in, double source_peak,

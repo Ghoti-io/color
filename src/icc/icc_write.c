@@ -77,6 +77,8 @@
  * got before this file existed.
  */
 
+#include <ghoti.io/math/basic.h>
+#include <ghoti.io/math/elementary.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -287,7 +289,7 @@ static size_t gcol_icc_write_trc(
   gcol_icc_put_u32(p + 8, GCOL_ICC_TRC_POINTS);
   for (unsigned int i = 0; i < GCOL_ICC_TRC_POINTS; i++) {
     double x = (double)i / (double)(GCOL_ICC_TRC_POINTS - 1u);
-    double linear = x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4);
+    double linear = x <= 0.04045 ? x / 12.92 : gmath_pow((x + 0.055) / 1.055, 2.4);
     double scaled = (linear * 65535.0) + 0.5;
     if (scaled < 0.0) {
       scaled = 0.0;

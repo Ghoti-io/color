@@ -28,6 +28,8 @@
 
 #include <ghoti.io/color/math.h>
 
+#include <ghoti.io/math/basic.h>
+#include <ghoti.io/math/elementary.h>
 #include <math.h>
 #include <string.h>
 
@@ -107,7 +109,7 @@ GCOL_Result gcol_icc_curve_decode(
     if (!(c->gamma > 0.0)) {
       return GCOL_ERR_CORRUPT;
     }
-    *linear = pow(encoded, c->gamma);
+    *linear = gmath_pow(encoded, c->gamma);
     return GCOL_OK;
   case GCOL_ICC_CURVE_SAMPLED: {
     if (!c->samples || c->sample_count < 2) {
@@ -132,19 +134,19 @@ GCOL_Result gcol_icc_curve_decode(
     double Y = 0.0;
     switch (c->para_function) {
     case 0:
-      Y = pow(X, p[0]);
+      Y = gmath_pow(X, p[0]);
       break;
     case 1:
-      Y = (X >= -p[2] / p[1]) ? pow(p[1] * X + p[2], p[0]) : 0.0;
+      Y = (X >= -p[2] / p[1]) ? gmath_pow(p[1] * X + p[2], p[0]) : 0.0;
       break;
     case 2:
-      Y = (X >= -p[2] / p[1]) ? pow(p[1] * X + p[2], p[0]) + p[3] : p[3];
+      Y = (X >= -p[2] / p[1]) ? gmath_pow(p[1] * X + p[2], p[0]) + p[3] : p[3];
       break;
     case 3:
-      Y = (X >= p[4]) ? pow(p[1] * X + p[2], p[0]) : p[3] * X;
+      Y = (X >= p[4]) ? gmath_pow(p[1] * X + p[2], p[0]) : p[3] * X;
       break;
     case 4:
-      Y = (X >= p[4]) ? pow(p[1] * X + p[2], p[0]) + p[5]
+      Y = (X >= p[4]) ? gmath_pow(p[1] * X + p[2], p[0]) + p[5]
                       : p[3] * X + p[6];
       break;
     default:
@@ -171,7 +173,7 @@ GCOL_Result gcol_icc_curve_encode(
     if (!(c->gamma > 0.0)) {
       return GCOL_ERR_CORRUPT;
     }
-    *encoded = pow(linear, 1.0 / c->gamma);
+    *encoded = gmath_pow(linear, 1.0 / c->gamma);
     return GCOL_OK;
   case GCOL_ICC_CURVE_SAMPLED: {
     if (!c->samples || c->sample_count < 2) {
@@ -235,7 +237,7 @@ static bool samples_match_srgb(const uint16_t * samples, size_t n) {
   }
   for (size_t i = 0; i < n; i++) {
     double x = (double)i / (double)(n - 1u);
-    double lin = x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4);
+    double lin = x <= 0.04045 ? x / 12.92 : gmath_pow((x + 0.055) / 1.055, 2.4);
     long expect = (long)(lin * 65535.0 + 0.5);
     if (expect < 0) {
       expect = 0;
@@ -267,7 +269,7 @@ GCOL_Result gcol_icc_curve_to_transfer(
     info->gamma_value = 1.0;
     return GCOL_OK;
   case GCOL_ICC_CURVE_GAMMA:
-    if (fabs(c->gamma - 1.0) < 1e-6) {
+    if (gmath_fabs(c->gamma - 1.0) < 1e-6) {
       info->transfer = GCOL_TRANSFER_LINEAR;
       info->gamma_value = 1.0;
     } else {
@@ -300,7 +302,7 @@ GCOL_Result gcol_icc_curve_to_transfer(
       info->transfer_params[0] = p[0];
       info->transfer_params[1] = p[1];
       info->transfer_params[2] = p[2];
-      if (fabs(p[1]) > 1e-18) {
+      if (gmath_fabs(p[1]) > 1e-18) {
         info->transfer_params[4] = -p[2] / p[1];
       }
       break;
@@ -310,7 +312,7 @@ GCOL_Result gcol_icc_curve_to_transfer(
       info->transfer_params[2] = p[2];
       info->transfer_params[5] = p[3]; /* e */
       info->transfer_params[6] = p[3]; /* f = c so below-threshold is constant c */
-      if (fabs(p[1]) > 1e-18) {
+      if (gmath_fabs(p[1]) > 1e-18) {
         info->transfer_params[4] = -p[2] / p[1];
       }
       break;

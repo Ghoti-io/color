@@ -31,6 +31,8 @@
 
 #include "icc_lut.h"
 
+#include <ghoti.io/math/basic.h>
+#include <ghoti.io/math/elementary.h>
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
@@ -566,9 +568,9 @@ static void xyz_to_lab_encoded(const double xyz[3], double lab_enc[3]) {
   double xr = xyz[0] / 0.9642;
   double yr = xyz[1] / 1.0000;
   double zr = xyz[2] / 0.8249;
-  double fx = (xr > eps) ? cbrt(xr) : (kappa * xr + 16.0) / 116.0;
-  double fy = (yr > eps) ? cbrt(yr) : (kappa * yr + 16.0) / 116.0;
-  double fz = (zr > eps) ? cbrt(zr) : (kappa * zr + 16.0) / 116.0;
+  double fx = (xr > eps) ? gmath_cbrt(xr) : (kappa * xr + 16.0) / 116.0;
+  double fy = (yr > eps) ? gmath_cbrt(yr) : (kappa * yr + 16.0) / 116.0;
+  double fz = (zr > eps) ? gmath_cbrt(zr) : (kappa * zr + 16.0) / 116.0;
   const double L = 116.0 * fy - 16.0;
   const double a = 500.0 * (fx - fy);
   const double b = 200.0 * (fy - fz);

@@ -31,10 +31,12 @@
 #include "matrix_internal.h"
 
 #include <float.h>
+#include <ghoti.io/math/basic.h>
+#include <ghoti.io/math/elementary.h>
 #include <math.h>
 
 /* Not isfinite: the Windows headers' macro converts its argument to float on one path, which -Wfloat-conversion refuses. */
-#define gcol_finite(x) (fabs((double) (x)) <= DBL_MAX)
+#define gcol_finite(x) (gmath_fabs((double) (x)) <= DBL_MAX)
 
 /* Bradford; same digits as ICC fixtures' generate.py. */
 static const double gcol_bradford[9] = {
@@ -76,8 +78,8 @@ GCOL_API GCOL_Result gcol_chromatic_adapt(GCOL_Chromaticity from,
   gcol_xy_to_xyz(to.x, to.y, dst);
 
   if (method == GCOL_CAT_XYZ_SCALING) {
-    if (!(fabs(src[0]) > 1e-18) || !(fabs(src[1]) > 1e-18) ||
-        !(fabs(src[2]) > 1e-18)) {
+    if (!(gmath_fabs(src[0]) > 1e-18) || !(gmath_fabs(src[1]) > 1e-18) ||
+        !(gmath_fabs(src[2]) > 1e-18)) {
       return GCOL_ERR_UNSUPPORTED;
     }
     for (int i = 0; i < 9; i++) {
@@ -100,8 +102,8 @@ GCOL_API GCOL_Result gcol_chromatic_adapt(GCOL_Chromaticity from,
   double cone_src[3], cone_dst[3];
   gcol_mat3_vec(ma, src, cone_src);
   gcol_mat3_vec(ma, dst, cone_dst);
-  if (!(fabs(cone_src[0]) > 1e-18) || !(fabs(cone_src[1]) > 1e-18) ||
-      !(fabs(cone_src[2]) > 1e-18)) {
+  if (!(gmath_fabs(cone_src[0]) > 1e-18) || !(gmath_fabs(cone_src[1]) > 1e-18) ||
+      !(gmath_fabs(cone_src[2]) > 1e-18)) {
     return GCOL_ERR_UNSUPPORTED;
   }
   double diag[9] = {0};

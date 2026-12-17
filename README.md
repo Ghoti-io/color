@@ -99,8 +99,9 @@ Fuzz corpora live under `tests/fuzz/corpus/<harness>/`. Only hand-built
 `*.seed` files are tracked; units the fuzzer discovers stay local.
 ## Dependencies
 
-`cutil`, for the allocator interface, and `security`, for the MD5 an ICC
-profile identifier is defined as.
+`cutil`, for the allocator interface; `security`, for the MD5 an ICC profile
+identifier is defined as; and `math`, for every floating-point function, so
+that a transfer curve or a LogLuv decode is the same bits on every target.
 
 ## Documentation
 

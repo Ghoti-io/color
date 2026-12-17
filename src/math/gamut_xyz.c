@@ -34,10 +34,12 @@
 #include "matrix_internal.h"
 
 #include <float.h>
+#include <ghoti.io/math/basic.h>
+#include <ghoti.io/math/elementary.h>
 #include <math.h>
 
 /* Not isfinite: the Windows headers' macro converts its argument to float on one path, which -Wfloat-conversion refuses. */
-#define gcol_finite(x) (fabs((double) (x)) <= DBL_MAX)
+#define gcol_finite(x) (gmath_fabs((double) (x)) <= DBL_MAX)
 
 static int chroma_usable(const GCOL_Chromaticity * c) {
   return c->y > 0.0 && gcol_finite(c->x) && gcol_finite(c->y);

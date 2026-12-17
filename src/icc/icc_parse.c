@@ -33,6 +33,8 @@
 
 #include <ghoti.io/security/md5.h>
 
+#include <ghoti.io/math/basic.h>
+#include <ghoti.io/math/elementary.h>
 #include <math.h>
 #include <string.h>
 
@@ -234,7 +236,7 @@ static void xyz_to_xy(const double xyz[3], GCOL_Chromaticity * c) {
 
 static bool matrix_near(const double a[9], const double b[9], double tol) {
   for (int i = 0; i < 9; i++) {
-    if (fabs(a[i] - b[i]) > tol) {
+    if (gmath_fabs(a[i] - b[i]) > tol) {
       return false;
     }
   }
