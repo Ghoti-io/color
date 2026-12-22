@@ -153,15 +153,13 @@ CC := cc
 # to a double, and then LogLuv decodes differ from every other build.
 # -ffp-contract=off is named rather than left to the compiler's default: a fused
 # multiply-add rounds once where the source says twice.
-ifneq ($(filter i386-% i486-% i586-% i686-%,$(shell $(CC) -dumpmachine 2>/dev/null)),)
-FP_CFLAGS_ARCH := -msse2 -mfpmath=sse
-endif
-ifneq ($(filter i386-% i486-% i586-% i686-%,$(shell $(CXX) -dumpmachine 2>/dev/null)),)
-FP_CXXFLAGS_ARCH := -msse2 -mfpmath=sse
-endif
+# The compiler is asked what it builds for, not the machine it runs on: a cross
+# compiler and `CC="gcc -m32"` on a 64-bit host need the flags too
+# (tools/check-arch-flags.sh).
+ARCH_FP_FLAGS := $(if $(shell $(CC) $(EXTRA_CFLAGS) -dM -E -x c /dev/null 2>/dev/null | grep -w __i386__),-msse2 -mfpmath=sse)
 FP_FLAGS := -ffp-contract=off
 
-CXXFLAGS := -pedantic-errors -Wall -Wextra -Werror -Wno-error=unused-function -Wfatal-errors -std=c++20 -O1 -g $(FP_FLAGS) $(FP_CXXFLAGS_ARCH) $(EXTRA_CXXFLAGS)
+CXXFLAGS := -pedantic-errors -Wall -Wextra -Werror -Wno-error=unused-function -Wfatal-errors -std=c++20 -O1 -g $(FP_FLAGS) $(ARCH_FP_FLAGS) $(EXTRA_CXXFLAGS)
 # -Wstrict-aliasing=1 and -fstrict-aliasing, named rather than inherited.
 # -Wall sets the aliasing warning to level 3, which is silent on the probe
 # check-aliasing compiles. An explicit level beats -Wall from either side.
@@ -171,7 +169,7 @@ CXXFLAGS := -pedantic-errors -Wall -Wextra -Werror -Wno-error=unused-function -W
 # shape is reported at level 1 and silent at 0, 2, and 3. Do not simplify it
 # to `*(int *)&local`, which fires at every level from 1 up and certifies
 # nothing. check-aliasing is the measurement.
-CFLAGS := -pedantic-errors -Wall -Wextra -Werror -Wfloat-conversion -fstrict-aliasing -Wstrict-aliasing=1 -Wno-error=unused-function -Wfatal-errors -std=c17 $(OPT_CFLAGS) -g $(FP_FLAGS) $(FP_CFLAGS_ARCH) $(EXTRA_CFLAGS)
+CFLAGS := -pedantic-errors -Wall -Wextra -Werror -Wfloat-conversion -fstrict-aliasing -Wstrict-aliasing=1 -Wno-error=unused-function -Wfatal-errors -std=c17 $(OPT_CFLAGS) -g $(FP_FLAGS) $(ARCH_FP_FLAGS) $(EXTRA_CFLAGS)
 ifeq ($(OS_NAME), Windows)
 CFLAGS += -DGCOL_STATIC
 CXXFLAGS += -DGCOL_STATIC
@@ -244,7 +242,7 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 
 # coverage clears this: --coverage links the gcov runtime, whose mangle_path
 # check-symbols is right to reject in a shipping library.
-TEST_GATES ?= check-symbols check-aliasing check-stamps check-sanitizer-build
+TEST_GATES ?= check-symbols check-aliasing check-arch-flags check-stamps check-sanitizer-build
 
 VALGRIND_FLAGS := --leak-check=full --show-leak-kinds=definite,indirect,possible --track-origins=yes --error-exitcode=1 --suppressions=tests/valgrind.supp
 
@@ -607,6 +605,13 @@ $(foreach pair,$(TEST_PAIRS),\
 	$(eval $(call asan-test-executable-rule,$(word 1,$(subst |, ,$(pair))),$(word 2,$(subst |, ,$(pair))))))
 
 ASAN_TEST_EXECUTABLES := $(addprefix $(ASAN_APP_DIR)/,$(addsuffix $(EXE_EXTENSION),$(TEST_NAMES)))
+
+.PHONY: check-arch-flags print-arch-fp-flags
+print-arch-fp-flags:
+	@echo '$(ARCH_FP_FLAGS)'
+
+check-arch-flags: ## Fail unless the SSE flags follow the compiler's target, not the build machine
+	@CC='$(CC)' EXTRA_CFLAGS='$(EXTRA_CFLAGS)' MAKE='$(MAKE_COMMAND)' tools/check-arch-flags.sh
 
 # The ASan tree is built with its own flags (-O1 and the instrumentation), and
 # with -Werror a warning that only those flags raise fails test-asan while
