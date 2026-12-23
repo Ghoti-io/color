@@ -208,6 +208,10 @@ GCOL_API GCOL_Result gcol_transform_create_model(const GCOL_Allocator * alloc,
  * only AToB). Absolute uses the same tables, then scales PCS XYZ by
  * media_white / D50. Perceptual uses A2B0 only; saturation uses A2B2 only;
  * without the matching table either is refused.
+ *
+ * @p src is borrowed, not copied: the transform reads its tables on every
+ * ::gcol_transform_apply. Keep the profile until the transform is freed. @p dst
+ * is copied.
  */
 GCOL_API GCOL_Result gcol_transform_create_icc(const GCOL_Allocator * alloc,
     const GCOL_ICC_Profile * src, const GCOL_Color_Info * dst,
@@ -220,6 +224,9 @@ GCOL_API GCOL_Result gcol_transform_create_icc(const GCOL_Allocator * alloc,
  * Destination CMYK/LUT path. Intent selection matches
  * ::gcol_transform_create_icc (B2A1 for relative/absolute, B2A0 for
  * perceptual, B2A2 for saturation). Lab PCS B2A is supported.
+ *
+ * @p dst is borrowed, not copied: keep the profile until the transform is
+ * freed. @p src is copied.
  */
 GCOL_API GCOL_Result gcol_transform_create_to_icc(const GCOL_Allocator * alloc,
     const GCOL_Color_Info * src, const GCOL_ICC_Profile * dst,
@@ -227,7 +234,9 @@ GCOL_API GCOL_Result gcol_transform_create_to_icc(const GCOL_Allocator * alloc,
     GCOL_CMYK_Polarity cmyk_polarity, GCOL_Transform ** out);
 
 /**
- * @brief Free a transform from ::gcol_transform_create.
+ * @brief Free a transform from any of the create functions above.
+ *
+ * A profile the transform was built from is not freed.
  */
 GCOL_API void gcol_transform_free(GCOL_Transform * xform);
 
