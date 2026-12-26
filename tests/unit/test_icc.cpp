@@ -688,6 +688,32 @@ TEST(IccLut, LabPcsRoundTrip) {
   gcol_icc_free(lab);
 }
 
+/* Gray's white reaches the PCS as ICC.1's XYZ; the destination has to be
+ * adapted to that white and not to a rounding of it. */
+TEST(PcsWhite, GrayWhiteIsDestinationWhite) {
+  GCOL_Color_Info src, dst;
+  gcol_color_info_default(&src);
+  gcol_color_info_default(&dst);
+  ASSERT_TRUE(gcol_color_info_set_gamut(&dst, GCOL_PRIMARIES_SRGB));
+  dst.transfer = GCOL_TRANSFER_LINEAR;
+  src.white_stated = true;
+  src.gamut.white = dst.gamut.white;
+  src.transfer = GCOL_TRANSFER_LINEAR;
+  GCOL_Transform * x = nullptr;
+  ASSERT_EQ(gcol_transform_create_model(nullptr, &src, GCOL_PIXEL_GRAY, &dst,
+                GCOL_PIXEL_RGB, GCOL_INTENT_RELATIVE_COLORIMETRIC, 0, &x),
+      GCOL_OK);
+  const double in = 1.0;
+  double out[3] = {0, 0, 0};
+  const GCOL_Sample_Layout a = {GCOL_SAMPLE_FLOAT64, 1, GCOL_PIXEL_GRAY};
+  const GCOL_Sample_Layout b = {GCOL_SAMPLE_FLOAT64, 3, GCOL_PIXEL_RGB};
+  ASSERT_EQ(gcol_transform_apply(x, &a, &in, &b, out, 1), GCOL_OK);
+  for (int i = 0; i < 3; i++) {
+    EXPECT_NEAR(out[i], 1.0, 1e-9) << i;
+  }
+  gcol_transform_free(x);
+}
+
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

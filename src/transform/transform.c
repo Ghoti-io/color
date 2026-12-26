@@ -95,9 +95,13 @@ struct GCOL_Transform {
   double absolute_ratio;
 };
 
-static const GCOL_Chromaticity gcol_pcs_d50 = {0.3457, 0.3585};
 /** ICC PCS illuminant XYZ (D50). */
 static const double gcol_pcs_d50_xyz[3] = {0.9642, 1.0000, 0.8249};
+/** The same white as a chromaticity, for adapting to and from it.  It is
+ * derived, because the rounded (0.3457, 0.3585) is a slightly different white
+ * from the one the tables and gray profiles state. */
+static const GCOL_Chromaticity gcol_pcs_d50 = {
+    0.9642 / (0.9642 + 1.0 + 0.8249), 1.0 / (0.9642 + 1.0 + 0.8249)};
 
 static void abs_scale_from_profile(const GCOL_ICC_Profile * profile,
     GCOL_Rendering_Intent intent, double out[3]) {
