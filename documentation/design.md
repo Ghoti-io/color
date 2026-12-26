@@ -59,14 +59,29 @@ Two things, stated rather than glossed.
 The v4 tail above is genuine work, and `multiProcessElementsType`, spot colour
 and the reference-medium gamut are not implemented.
 
-**Perceptual and saturation intents have no specification of their own.** A
-profile may still carry A2B0/B2A0 or A2B2/B2A2 tables; applying those bytes
-under the matching intent is honouring the profile, not inventing a mapping.
-Without those tables, the intent returns `GCOL_ERR_UNSUPPORTED`. Inventing a
-silent default gamut map would be the wrong kind of helpful. Colorimetric
-intents do not have this problem: they are defined, and a disagreement there
-is a bug in one of the two implementations. Absolute colorimetric on the LUT
-path uses the colorimetric tables and scales by media white / D50.
+**Which data answers a rendering intent is specified; the gamut map is not.**
+ICC.1:2022 8.10.2 gives the order: a profile's table for the intent, else its
+A2B0/B2A0 table, else the matrix and curves. So a matrix/TRC or gray
+description answers every intent with its one colorimetric transform, and
+saturation on a profile with only A2B0 reads A2B0. littleCMS does the same.
+What no specification gives is a way to invent a perceptual or saturation
+mapping from colorimetry, and this library does not. One
+case is narrower than 8.10.2: in a profile that carries tables, the matrix and
+curves are not read, so an intent no table answers is
+`GCOL_ERR_UNSUPPORTED`. Absolute colorimetric on
+the table path uses relative colorimetric's table and scales by media white /
+D50.
+
+## Sources that are colorimetry
+
+A transform also takes CIE L\*a\*b\* or XYZ under a stated white. PDF's Lab,
+CalGray and CalRGB spaces are defined that way (ISO 32000-1 8.6.5), and
+CalRGB's matrix need not be one that a white point and three primaries can
+state. Such a source has no curve and no primaries, so its samples are the
+values themselves and not fractions.
+
+A profile whose data color space is Lab takes the same L\*a\*b\* values, encoded
+as its table expects them.
 
 ## Why it is not part of the image library
 

@@ -156,9 +156,13 @@ int main(void) {
   tables in a description you got from a profile belong to the profile too.
 - **Say which way your CMYK runs.** In some files 0 means no ink and in others it
   means full ink. You have to pass a `GCOL_CMYK_Polarity`.
-- **The perceptual and saturation intents need a profile that defines them.**
-  Without its tables you get `GCOL_ERR_UNSUPPORTED`. The two colorimetric
-  intents have an exact definition and need nothing extra.
+- **Lab and XYZ can be converted from.** Pass `GCOL_PIXEL_LAB` or
+  `GCOL_PIXEL_XYZ` to `gcol_transform_create_model()` with a description that
+  states only the white point. The samples are the L\*a\*b\* or XYZ values as
+  `float` or `double`, not fractions.
+- **Every intent works where the data answers it.** A profile's own table for
+  the intent is used when it has one. A matrix profile or plain description
+  answers all four with its colorimetric transform.
 - **A finished transform can be shared between threads.** Nothing changes it
   after it is created.
 

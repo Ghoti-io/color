@@ -371,7 +371,7 @@ static GCOL_Result load_a2b_tag(const GCOL_Allocator * alloc,
     return GCOL_ERR_CORRUPT;
   }
   uint8_t expect = 0;
-  if (data_space == GCOL_ICC_SIG_RGB) {
+  if (data_space == GCOL_ICC_SIG_RGB || data_space == GCOL_ICC_SIG_LAB) {
     expect = 3;
   } else if (data_space == GCOL_ICC_SIG_CMYK) {
     expect = 4;
@@ -852,16 +852,15 @@ const gcol_icc_lut_t * gcol_icc_a2b_for_intent(
   if (!profile) {
     return NULL;
   }
+  /* ICC.1:2022 8.10.2: the intent's own table, else A2B0. */
   if (intent == GCOL_INTENT_PERCEPTUAL) {
-    /* Honour the profile's perceptual table only — never invent a mapping. */
     return profile->a2b0;
   }
   if (intent == GCOL_INTENT_SATURATION) {
-    return profile->a2b2;
+    return profile->a2b2 ? profile->a2b2 : profile->a2b0;
   }
   if (intent == GCOL_INTENT_RELATIVE_COLORIMETRIC ||
       intent == GCOL_INTENT_ABSOLUTE_COLORIMETRIC) {
-    /* Prefer A2B1; fall back to A2B0 when it is the only AToB (ICC §). */
     return profile->a2b ? profile->a2b : profile->a2b0;
   }
   return NULL;
@@ -885,7 +884,7 @@ const gcol_icc_lut_t * gcol_icc_b2a_for_intent(
     return profile->b2a0;
   }
   if (intent == GCOL_INTENT_SATURATION) {
-    return profile->b2a2;
+    return profile->b2a2 ? profile->b2a2 : profile->b2a0;
   }
   if (intent == GCOL_INTENT_RELATIVE_COLORIMETRIC ||
       intent == GCOL_INTENT_ABSOLUTE_COLORIMETRIC) {

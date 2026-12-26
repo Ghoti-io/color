@@ -31,13 +31,12 @@
  * the unit interval.  Float output is clipped only with
  * ::GCOL_TRANSFORM_CLIP.
  *
- * Perceptual and saturation intents have no specification of their own.
- * When an ICC profile carries an A2B0/B2A0 (perceptual) or A2B2/B2A2
- * (saturation) table, requesting that intent applies the table — those
- * bytes are the profile author's mapping. When no such table exists, the
- * intent returns ::GCOL_ERR_UNSUPPORTED rather than inventing a gamut map.
- * Colorimetric intents are specification-defined; absolute colorimetric on
- * the LUT path scales relative PCS XYZ by media_white / D50.
+ * Which data answers an intent follows the precedence of ICC.1:2022 8.10.2.
+ * A profile's table for the intent is used when it has one, and its A2B0/B2A0
+ * table when it does not.  A matrix/TRC or gray description has one transform,
+ * which answers every intent: perceptual and saturation read it as relative
+ * colorimetric.  No gamut map is invented.  Absolute colorimetric on the
+ * table path scales relative PCS XYZ by media_white / D50.
  */
 
 #ifndef GHOTI_IO_GCOL_TRANSFORM_H
@@ -75,6 +74,17 @@ typedef enum {
   /** 1 = gray, 2 = gray and alpha (copied through).  Only for a transform
    *  built by ::gcol_transform_create_model with a gray endpoint. */
   GCOL_PIXEL_GRAY,
+  /**
+   * CIE 1976 L*a*b*, a source only: 3 = L*, a*, b*; 4 adds alpha.  Samples are
+   * the values themselves (L* 0 to 100), not fractions, so the sample type
+   * must be a floating one.
+   */
+  GCOL_PIXEL_LAB,
+  /**
+   * CIE 1931 XYZ, a source only: 3 = X, Y, Z; 4 adds alpha.  Y is 1 at the
+   * stated white.  The sample type must be a floating one.
+   */
+  GCOL_PIXEL_XYZ,
   GCOL_PIXEL_COUNT
 } GCOL_Pixel_Model;
 
@@ -84,11 +94,12 @@ typedef enum {
  * Interleaved only. Nothing here describes compression, subsampling, or
  * palettes - that stays in libs/image.  The model must match the transform's
  * side: RGB for an RGB endpoint, GRAY for a gray one, CMYK for a CMYK
- * profile.
+ * profile, LAB or XYZ for such a source or for a profile whose data colour
+ * space is Lab.
  */
 typedef struct GCOL_Sample_Layout {
   GCOL_Sample_Type type;  ///< Storage type of one sample.
-  unsigned channel_count; ///< RGB: 3 or 4; CMYK: 4; GRAY: 1 or 2.
+  unsigned channel_count; ///< RGB, LAB, XYZ: 3 or 4; CMYK: 4; GRAY: 1 or 2.
   GCOL_Pixel_Model model; ///< ::GCOL_PIXEL_RGB by default (zero-init).
 } GCOL_Sample_Layout;
 
@@ -151,12 +162,13 @@ typedef struct GCOL_Transform GCOL_Transform;
  * from may be freed afterwards.  When both sides are absolute the luminance is
  * kept: a sample of N cd/m^2 is written as N cd/m^2 on the destination's
  * scale (unless ::GCOL_TRANSFORM_TONE_MAP maps the peaks).
- * Supports matrix/TRC RGB descriptions under relative and absolute
- * colorimetric intents (PCS XYZ). Relative adapts through D50 (Bradford);
- * absolute skips chromatic adaptation so illuminant differences remain.
+ * Takes matrix/TRC RGB descriptions (PCS XYZ).  Relative colorimetric adapts
+ * through D50 (Bradford); absolute skips chromatic adaptation so illuminant
+ * differences remain.  Perceptual and saturation are the relative
+ * colorimetric transform (ICC.1:2022 8.10.2).
  * Absolute PQ sources are mapped into a relative destination by scaling
  * through white_luminance unless ::GCOL_TRANSFORM_TONE_MAP is set, which
- * applies the BT.2390 PQ EETF. Other intents return ::GCOL_ERR_UNSUPPORTED.
+ * applies the BT.2390 PQ EETF.
  *
  * @param alloc Allocator, or NULL for the default.
  * @param src Source description. Must state primaries, white, and transfer.
@@ -167,8 +179,8 @@ typedef struct GCOL_Transform GCOL_Transform;
  * @return ::GCOL_ERR_INVALID for an intent, flag bit or description field
  *   outside its range, or a curve whose terms do not describe one;
  *   ::GCOL_ERR_UNSUPPORTED for an unstated transfer, a destination curve with
- *   no inverse (constant, or a falling parametric), or an intent the path
- *   does not have.  The same checks of intent, flags and CMYK polarity apply
+ *   no inverse (constant, or a falling parametric), or a profile with no
+ *   table that answers the intent.  The same checks of intent, flags and CMYK polarity apply
  *   to the other create functions.
  */
 GCOL_API GCOL_Result gcol_transform_create(const GCOL_Allocator * alloc,
@@ -176,9 +188,17 @@ GCOL_API GCOL_Result gcol_transform_create(const GCOL_Allocator * alloc,
     GCOL_Rendering_Intent intent, uint32_t flags, GCOL_Transform ** out);
 
 /**
- * @brief ::gcol_transform_create with either side gray.
+ * @brief ::gcol_transform_create with a gray endpoint, or a Lab or XYZ source.
  *
- * @p src_model and @p dst_model are ::GCOL_PIXEL_RGB or ::GCOL_PIXEL_GRAY.
+ * @p dst_model is ::GCOL_PIXEL_RGB or ::GCOL_PIXEL_GRAY.  @p src_model is one
+ * of those, ::GCOL_PIXEL_LAB or ::GCOL_PIXEL_XYZ.
+ *
+ * A Lab or XYZ source is colorimetry, so its description states a white point
+ * and nothing else is needed: primaries and transfer are not read.  L*a*b* is
+ * relative to that white, and XYZ has Y = 1 at it.  Relative, perceptual and
+ * saturation adapt it to the destination's white; absolute keeps it.  The
+ * conversion is CIE 15's, with a linear segment below (6/29)^3, and no input
+ * is clipped.
  * A gray endpoint needs a white point and a transfer and no primaries - what
  * ::gcol_icc_to_color_info gives for a gray profile.  Gray maps to the PCS
  * as its white scaled by the linear sample (ICC.1 F.2), so under relative
@@ -204,10 +224,14 @@ GCOL_API GCOL_Result gcol_transform_create_model(const GCOL_Allocator * alloc,
  * passes device values through (0 = no ink). Unknown polarity is refused for
  * CMYK sources.
  *
- * Relative colorimetric prefers A2B1 (falling back to A2B0 when that is the
- * only AToB). Absolute uses the same tables, then scales PCS XYZ by
- * media_white / D50. Perceptual uses A2B0 only; saturation uses A2B2 only;
- * without the matching table either is refused.
+ * Perceptual uses A2B0, relative colorimetric A2B1 and saturation A2B2, and
+ * A2B0 answers for either of the last two when its own table is missing
+ * (ICC.1:2022 8.10.2).  Absolute uses relative colorimetric's table, then
+ * scales PCS XYZ by media_white / D50.  A profile with tables but none that
+ * answers the intent is ::GCOL_ERR_UNSUPPORTED.
+ *
+ * A profile whose data colour space is Lab is applied to a ::GCOL_PIXEL_LAB
+ * layout; a value outside the encoding's range is clipped to it.
  *
  * @p src is borrowed, not copied: the transform reads its tables on every
  * ::gcol_transform_apply. Keep the profile until the transform is freed. @p dst
@@ -222,8 +246,9 @@ GCOL_API GCOL_Result gcol_transform_create_icc(const GCOL_Allocator * alloc,
  * @brief Build a transform from @p src into a parsed ICC profile (BToA).
  *
  * Destination CMYK/LUT path. Intent selection matches
- * ::gcol_transform_create_icc (B2A1 for relative/absolute, B2A0 for
- * perceptual, B2A2 for saturation). Lab PCS B2A is supported.
+ * ::gcol_transform_create_icc, over B2A0, B2A1 and B2A2.  Lab PCS B2A is
+ * supported; a destination whose data colour space is Lab is
+ * ::GCOL_ERR_UNSUPPORTED.
  *
  * @p dst is borrowed, not copied: keep the profile until the transform is
  * freed. @p src is copied.

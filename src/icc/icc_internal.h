@@ -142,11 +142,10 @@ bool gcol_icc_has_lut(const GCOL_ICC_Profile * profile);
 
 /**
  * Device→PCS LUT for @p intent.
- * Perceptual returns A2B0 only; saturation returns A2B2 only (never invent
- * a mapping). Relative prefers A2B1 and may fall back to A2B0 when that is
- * the only table (ICC-permitted). Absolute uses the colorimetric tables
- * (same selection as relative); the media-white scale is applied by the
- * transform, not here.
+ * ICC.1:2022 8.10.2: perceptual is A2B0, relative A2B1 and saturation A2B2,
+ * with A2B0 standing in for a missing one of the last two. Absolute selects
+ * as relative does; the media-white scale is applied by the transform, not
+ * here.
  */
 const gcol_icc_lut_t * gcol_icc_a2b_for_intent(
     const GCOL_ICC_Profile * profile, GCOL_Rendering_Intent intent);

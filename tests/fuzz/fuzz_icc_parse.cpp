@@ -16,6 +16,42 @@
 #include <cstring>
 
 #include <ghoti.io/color/icc.h>
+#include <ghoti.io/color/transform.h>
+
+/* Parsing accepts a table; running it is what walks its stages. */
+static void apply_tables(const GCOL_ICC_Profile * profile) {
+  GCOL_Color_Info srgb;
+  gcol_color_info_default(&srgb);
+  (void)gcol_color_info_set_gamut(&srgb, GCOL_PRIMARIES_SRGB);
+  srgb.transfer = GCOL_TRANSFER_SRGB;
+  static const double in[4] = {0.0, 1.0, 0.37, 0.81};
+  double out[4];
+  for (int intent = 0; intent < GCOL_INTENT_COUNT; intent++) {
+    for (int to = 0; to < 2; to++) {
+      GCOL_Transform * x = nullptr;
+      const GCOL_Rendering_Intent i = (GCOL_Rendering_Intent)intent;
+      const GCOL_Result r = to
+          ? gcol_transform_create_to_icc(nullptr, &srgb, profile, i, 0,
+                GCOL_CMYK_POLARITY_INK, &x)
+          : gcol_transform_create_icc(nullptr, profile, &srgb, i, 0,
+                GCOL_CMYK_POLARITY_INK, &x);
+      if (r != GCOL_OK) {
+        continue;
+      }
+      /* Every layout: the transform refuses those that are not its own. */
+      for (int model = 0; model < GCOL_PIXEL_COUNT; model++) {
+        for (unsigned channels = 1; channels <= 4; channels++) {
+          GCOL_Sample_Layout other = {
+              GCOL_SAMPLE_FLOAT64, channels, (GCOL_Pixel_Model)model};
+          GCOL_Sample_Layout rgb = {GCOL_SAMPLE_FLOAT64, 3, GCOL_PIXEL_RGB};
+          (void)gcol_transform_apply(
+              x, to ? &rgb : &other, in, to ? &other : &rgb, out, 1);
+        }
+      }
+      gcol_transform_free(x);
+    }
+  }
+}
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   if (data == nullptr) {
@@ -40,6 +76,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     (void)gcol_icc_profile_id(profile, id);
     (void)gcol_icc_description(profile);
     (void)gcol_icc_is_matrix_trc(profile);
+    apply_tables(profile);
     gcol_icc_free(profile);
   }
   return 0;

@@ -21,8 +21,8 @@
 /**
  * @file
  *
- * Relative and absolute colorimetric transforms: RGB↔RGB via XYZ, ICC LUT/CMYK,
- * optional BPC and BT.2390 PQ EETF.
+ * Transforms through PCS XYZ: descriptions (RGB, gray, Lab, XYZ) and ICC
+ * tables, with optional BPC and BT.2390 PQ EETF.
  */
 
 #include <ghoti.io/color/macros.h>
@@ -89,6 +89,11 @@ struct GCOL_Transform {
   const GCOL_ICC_Profile * icc_profile;
   uint8_t src_channels;
   uint8_t dst_channels;
+  /** LAB or XYZ when the source takes that layout; RGB otherwise, where the
+   * channel count says which layout fits. */
+  GCOL_Pixel_Model src_model;
+  /** XYZ of a Lab source's white. */
+  double src_white[3];
   gcol_xform_curve_t src_curve[3];
   gcol_xform_curve_t dst_curve[3];
   /** Source over destination white when both are absolute, else 1. */
@@ -289,6 +294,11 @@ static bool layout_ok_src(
   if (!layout || layout->type >= GCOL_SAMPLE_TYPE_COUNT) {
     return false;
   }
+  if (x->src_model == GCOL_PIXEL_LAB || x->src_model == GCOL_PIXEL_XYZ) {
+    /* Values, not fractions: an integer type has no way to hold them. */
+    return layout->model == x->src_model && layout->type != GCOL_SAMPLE_UINT8 &&
+        (layout->channel_count == 3u || layout->channel_count == 4u);
+  }
   if (layout->model == GCOL_PIXEL_CMYK) {
     return layout->channel_count == 4u && x->src_channels == 4u;
   }
@@ -446,6 +456,45 @@ static GCOL_Result build_rgb_to_pcs(
   return GCOL_OK;
 }
 
+/** XYZ of a white of Y = 1 stated as a chromaticity. */
+static GCOL_Result white_xyz(GCOL_Chromaticity c, double w[3]) {
+  if (!isfinite(c.x) || !isfinite(c.y) || c.y == 0.0) {
+    return GCOL_ERR_INVALID;
+  }
+  w[0] = c.x / c.y;
+  w[1] = 1.0;
+  w[2] = (1.0 - c.x - c.y) / c.y;
+  return GCOL_OK;
+}
+
+/**
+ * The matrix from a source's XYZ to the PCS: identity under absolute
+ * colorimetric, Bradford from its white to D50 otherwise.
+ */
+static GCOL_Result build_xyz_to_pcs(
+    const GCOL_Color_Info * info, int absolute, double out[9]) {
+  if (!absolute) {
+    return gcol_chromatic_adapt(
+        info->gamut.white, gcol_pcs_d50, GCOL_CAT_BRADFORD, out);
+  }
+  memset(out, 0, 9 * sizeof(double));
+  out[0] = out[4] = out[8] = 1.0;
+  return GCOL_OK;
+}
+
+/** L*a*b* to XYZ relative to @p white (CIE 15). */
+static void lab_to_xyz(
+    const double white[3], const double lab[3], double xyz[3]) {
+  const double edge = 6.0 / 29.0;
+  const double slope = 3.0 * edge * edge;
+  const double fy = (lab[0] + 16.0) / 116.0;
+  const double f[3] = {fy + lab[1] / 500.0, fy, fy - lab[2] / 200.0};
+  for (int i = 0; i < 3; i++) {
+    const double t = f[i];
+    xyz[i] = white[i] * (t > edge ? t * t * t : slope * (t - 4.0 / 29.0));
+  }
+}
+
 /** cd/m^2 of a full-scale sample of an absolute description, or 0. */
 static double absolute_white(
     const GCOL_Color_Info * info, const GCOL_Curve * curve) {
@@ -592,13 +641,10 @@ static GCOL_Result build_gray_to_pcs(
     const GCOL_Color_Info * info, int absolute, double out[9]) {
   double w[3];
   if (absolute) {
-    const GCOL_Chromaticity c = info->gamut.white;
-    if (c.y == 0.0 || !(c.y == c.y) || !(c.x == c.x)) {
-      return GCOL_ERR_INVALID;
+    GCOL_Result r = white_xyz(info->gamut.white, w);
+    if (r != GCOL_OK) {
+      return r;
     }
-    w[0] = c.x / c.y;
-    w[1] = 1.0;
-    w[2] = (1.0 - c.x - c.y) / c.y;
   }
   else {
     memcpy(w, gcol_pcs_d50_xyz, sizeof(w));
@@ -628,31 +674,43 @@ GCOL_API GCOL_Result gcol_transform_create_model(const GCOL_Allocator * alloc,
   if (!src || !dst) {
     return GCOL_ERR_INVALID;
   }
-  if ((src_model != GCOL_PIXEL_RGB && src_model != GCOL_PIXEL_GRAY) ||
+  const bool src_cie =
+      src_model == GCOL_PIXEL_LAB || src_model == GCOL_PIXEL_XYZ;
+  if ((src_model != GCOL_PIXEL_RGB && src_model != GCOL_PIXEL_GRAY &&
+          !src_cie) ||
       (dst_model != GCOL_PIXEL_RGB && dst_model != GCOL_PIXEL_GRAY)) {
     return GCOL_ERR_INVALID;
   }
+  /* Colorimetry has no transfer curve: whatever the description says about
+   * one is not about these samples. */
+  GCOL_Color_Info cie;
+  if (src_cie) {
+    cie = *src;
+    cie.transfer = GCOL_TRANSFER_UNKNOWN;
+    src = &cie;
+  }
   const bool src_gray = src_model == GCOL_PIXEL_GRAY;
   const bool dst_gray = dst_model == GCOL_PIXEL_GRAY;
-  // Gray needs a white and nothing else; RGB needs primaries too.
+  // Gray, Lab and XYZ need a white and nothing else; RGB needs primaries too.
   if (!src->white_stated || !dst->white_stated ||
-      (!src_gray && !src->primaries_stated) ||
+      (!src_gray && !src_cie && !src->primaries_stated) ||
       (!dst_gray && !dst->primaries_stated)) {
     return GCOL_ERR_INVALID;
   }
   if (!arguments_ok(intent, flags, GCOL_CMYK_POLARITY_UNKNOWN)) {
     return GCOL_ERR_INVALID;
   }
-  if (intent != GCOL_INTENT_RELATIVE_COLORIMETRIC &&
-      intent != GCOL_INTENT_ABSOLUTE_COLORIMETRIC) {
-    /* Perceptual / saturation: vendor-defined; not implemented. */
-    return GCOL_ERR_UNSUPPORTED;
+  if ((unsigned)src->reference >= (unsigned)GCOL_REFERENCE_COUNT ||
+      (unsigned)src->sample_scale >= (unsigned)GCOL_SAMPLE_SCALE_COUNT) {
+    return GCOL_ERR_INVALID;
   }
   const unsigned src_channels = src_gray ? 1u : 3u;
   const unsigned dst_channels = dst_gray ? 1u : 3u;
   GCOL_Curve src_curves[3] = {{0}};
   GCOL_Curve dst_curves[3] = {{0}};
-  GCOL_Result cr = endpoint_curves(src, src_channels, false, src_curves);
+  GCOL_Result cr = src_cie
+      ? GCOL_OK
+      : endpoint_curves(src, src_channels, false, src_curves);
   if (cr == GCOL_OK) {
     cr = endpoint_curves(dst, dst_channels, true, dst_curves);
   }
@@ -665,8 +723,13 @@ GCOL_API GCOL_Result gcol_transform_create_model(const GCOL_Allocator * alloc,
 
   const int absolute = (intent == GCOL_INTENT_ABSOLUTE_COLORIMETRIC);
   double src_to_pcs[9];
-  GCOL_Result r = src_gray ? build_gray_to_pcs(src, absolute, src_to_pcs)
-                           : build_rgb_to_pcs(src, absolute, src_to_pcs);
+  double src_white[3] = {1.0, 1.0, 1.0};
+  GCOL_Result r = src_cie ? white_xyz(src->gamut.white, src_white) : GCOL_OK;
+  if (r == GCOL_OK) {
+    r = src_cie    ? build_xyz_to_pcs(src, absolute, src_to_pcs)
+        : src_gray ? build_gray_to_pcs(src, absolute, src_to_pcs)
+                   : build_rgb_to_pcs(src, absolute, src_to_pcs);
+  }
   if (r != GCOL_OK) {
     return r;
   }
@@ -700,6 +763,8 @@ GCOL_API GCOL_Result gcol_transform_create_model(const GCOL_Allocator * alloc,
   x->flags = flags;
   x->src_channels = (uint8_t)src_channels;
   x->dst_channels = (uint8_t)dst_channels;
+  x->src_model = src_cie ? src_model : GCOL_PIXEL_RGB;
+  memcpy(x->src_white, src_white, sizeof(x->src_white));
   x->lut = NULL;
   x->icc_profile = NULL;
   x->cmyk_polarity = GCOL_CMYK_POLARITY_UNKNOWN;
@@ -718,7 +783,9 @@ GCOL_API GCOL_Result gcol_transform_create_model(const GCOL_Allocator * alloc,
       x->absolute_ratio = s / d;
     }
   }
-  cr = hold_curves(alloc, src_curves, src_channels, false, x->src_curve);
+  cr = src_cie
+      ? GCOL_OK
+      : hold_curves(alloc, src_curves, src_channels, false, x->src_curve);
   if (cr == GCOL_OK) {
     cr = hold_curves(alloc, dst_curves, dst_channels, true, x->dst_curve);
   }
@@ -789,6 +856,8 @@ GCOL_API GCOL_Result gcol_transform_create_icc(const GCOL_Allocator * alloc,
   x->icc_profile = src;
   x->src_channels = lut->input_chan;
   x->dst_channels = 3;
+  x->src_model = src->data_space == GCOL_ICC_SIG_LAB ? GCOL_PIXEL_LAB
+                                                     : GCOL_PIXEL_RGB;
   x->cmyk_polarity = cmyk_polarity;
   abs_scale_from_profile(src, intent, x->abs_scale);
   memset(x->src_to_pcs, 0, sizeof(x->src_to_pcs));
@@ -817,7 +886,7 @@ GCOL_API GCOL_Result gcol_transform_create_to_icc(const GCOL_Allocator * alloc,
     return GCOL_ERR_INVALID;
   }
   const gcol_icc_lut_t * lut = gcol_icc_b2a_for_intent(dst, intent);
-  if (!lut) {
+  if (!lut || dst->data_space == GCOL_ICC_SIG_LAB) {
     return GCOL_ERR_UNSUPPORTED;
   }
   if (!src->primaries_stated || !src->white_stated ||
@@ -964,13 +1033,18 @@ GCOL_API GCOL_Result gcol_transform_apply(const GCOL_Transform * xform,
     double enc_dst[3] = {0.0, 0.0, 0.0};
     if (xform->kind == GCOL_XFORM_ICC_LUT) {
       double device[4];
-      for (unsigned c = 0; c < nsrc; c++) {
-        double v = clamp01(ch[c]);
-        if (src_layout->model == GCOL_PIXEL_CMYK &&
-            xform->cmyk_polarity == GCOL_CMYK_POLARITY_INK) {
-          v = 1.0 - v;
+      if (xform->src_model == GCOL_PIXEL_LAB) {
+        gcol_icc_lut_encode_lab(xform->lut, ch, device);
+      }
+      else {
+        for (unsigned c = 0; c < nsrc; c++) {
+          double v = clamp01(ch[c]);
+          if (src_layout->model == GCOL_PIXEL_CMYK &&
+              xform->cmyk_polarity == GCOL_CMYK_POLARITY_INK) {
+            v = 1.0 - v;
+          }
+          device[c] = v;
         }
-        device[c] = v;
       }
       double xyz[3];
       GCOL_Result lr = gcol_icc_lut_apply(xform->lut, device,
@@ -987,8 +1061,16 @@ GCOL_API GCOL_Result gcol_transform_apply(const GCOL_Transform * xform,
       gcol_mat3_vec(xform->pcs_to_dst, xyz, lin_dst);
     } else {
       double lin[3] = {0.0, 0.0, 0.0};
-      for (unsigned c = 0; c < nsrc; c++) {
-        lin[c] = decode_to_relative(xform, c, ch[c]);
+      if (xform->src_model == GCOL_PIXEL_LAB) {
+        lab_to_xyz(xform->src_white, ch, lin);
+      }
+      else if (xform->src_model == GCOL_PIXEL_XYZ) {
+        memcpy(lin, ch, sizeof(lin));
+      }
+      else {
+        for (unsigned c = 0; c < nsrc; c++) {
+          lin[c] = decode_to_relative(xform, c, ch[c]);
+        }
       }
       double xyz[3];
       gcol_mat3_vec(xform->src_to_pcs, lin, xyz);

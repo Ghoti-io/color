@@ -394,8 +394,8 @@ TEST(IccCmyk, TransformsWithPolarity) {
   gcol_icc_free(cmyk);
 }
 
-TEST(IccCmyk, PerceptualWithoutTableRefused) {
-  /* Matrix/TRC profile: no A2B0 to honour. */
+TEST(IccCmyk, PerceptualOnAMatrixIsColorimetric) {
+  /* One matrix transform answers every intent (ICC.1 8.10.2). */
   GCOL_Color_Info src, dst;
   gcol_color_info_default(&src);
   gcol_color_info_default(&dst);
@@ -403,10 +403,22 @@ TEST(IccCmyk, PerceptualWithoutTableRefused) {
   ASSERT_TRUE(gcol_color_info_set_gamut(&dst, GCOL_PRIMARIES_ADOBE_RGB));
   src.transfer = GCOL_TRANSFER_SRGB;
   dst.transfer = GCOL_TRANSFER_SRGB;
+  const double in[3] = {0.8, 0.3, 0.1};
+  double want[3], got[3];
+  const GCOL_Sample_Layout layout = {GCOL_SAMPLE_FLOAT64, 3, GCOL_PIXEL_RGB};
   GCOL_Transform * x = nullptr;
-  EXPECT_EQ(gcol_transform_create(nullptr, &src, &dst, GCOL_INTENT_PERCEPTUAL,
-                  0, &x),
-      GCOL_ERR_UNSUPPORTED);
+  ASSERT_EQ(gcol_transform_create(nullptr, &src, &dst,
+                GCOL_INTENT_RELATIVE_COLORIMETRIC, 0, &x),
+      GCOL_OK);
+  ASSERT_EQ(gcol_transform_apply(x, &layout, in, &layout, want, 1), GCOL_OK);
+  gcol_transform_free(x);
+  ASSERT_EQ(
+      gcol_transform_create(nullptr, &src, &dst, GCOL_INTENT_PERCEPTUAL, 0, &x), GCOL_OK);
+  ASSERT_EQ(gcol_transform_apply(x, &layout, in, &layout, got, 1), GCOL_OK);
+  gcol_transform_free(x);
+  for (int i = 0; i < 3; i++) {
+    EXPECT_EQ(got[i], want[i]) << i;
+  }
 }
 
 TEST(IccCmyk, PerceptualUsesA2B0Table) {
@@ -507,7 +519,8 @@ TEST(IccCmyk, DestinationCmykViaB2A) {
   gcol_icc_free(cmyk);
 }
 
-TEST(IccCmyk, SaturationWithoutTableRefused) {
+TEST(IccCmyk, SaturationOnAMatrixIsColorimetric) {
+  /* One matrix transform answers every intent (ICC.1 8.10.2). */
   GCOL_Color_Info src, dst;
   gcol_color_info_default(&src);
   gcol_color_info_default(&dst);
@@ -515,10 +528,22 @@ TEST(IccCmyk, SaturationWithoutTableRefused) {
   ASSERT_TRUE(gcol_color_info_set_gamut(&dst, GCOL_PRIMARIES_ADOBE_RGB));
   src.transfer = GCOL_TRANSFER_SRGB;
   dst.transfer = GCOL_TRANSFER_SRGB;
+  const double in[3] = {0.8, 0.3, 0.1};
+  double want[3], got[3];
+  const GCOL_Sample_Layout layout = {GCOL_SAMPLE_FLOAT64, 3, GCOL_PIXEL_RGB};
   GCOL_Transform * x = nullptr;
-  EXPECT_EQ(gcol_transform_create(nullptr, &src, &dst, GCOL_INTENT_SATURATION,
-                  0, &x),
-      GCOL_ERR_UNSUPPORTED);
+  ASSERT_EQ(gcol_transform_create(nullptr, &src, &dst,
+                GCOL_INTENT_RELATIVE_COLORIMETRIC, 0, &x),
+      GCOL_OK);
+  ASSERT_EQ(gcol_transform_apply(x, &layout, in, &layout, want, 1), GCOL_OK);
+  gcol_transform_free(x);
+  ASSERT_EQ(
+      gcol_transform_create(nullptr, &src, &dst, GCOL_INTENT_SATURATION, 0, &x), GCOL_OK);
+  ASSERT_EQ(gcol_transform_apply(x, &layout, in, &layout, got, 1), GCOL_OK);
+  gcol_transform_free(x);
+  for (int i = 0; i < 3; i++) {
+    EXPECT_EQ(got[i], want[i]) << i;
+  }
 }
 
 TEST(IccCmyk, SaturationUsesA2B2Table) {
@@ -712,6 +737,236 @@ TEST(PcsWhite, GrayWhiteIsDestinationWhite) {
     EXPECT_NEAR(out[i], 1.0, 1e-9) << i;
   }
   gcol_transform_free(x);
+}
+
+namespace {
+
+GCOL_Color_Info white_at(double x, double y) {
+  GCOL_Color_Info i;
+  gcol_color_info_default(&i);
+  i.white_stated = true;
+  i.gamut.white = {x, y};
+  return i;
+}
+
+GCOL_Color_Info d50_white() {
+  /* ICC.1's PCS white, (0.9642, 1.0, 0.8249), as a chromaticity. */
+  return white_at(0.9642 / 2.7891, 1.0 / 2.7891);
+}
+
+GCOL_Color_Info linear_srgb_info() {
+  GCOL_Color_Info i;
+  gcol_color_info_default(&i);
+  EXPECT_TRUE(gcol_color_info_set_gamut(&i, GCOL_PRIMARIES_SRGB));
+  i.transfer = GCOL_TRANSFER_LINEAR;
+  return i;
+}
+
+const GCOL_Sample_Layout kLab = {GCOL_SAMPLE_FLOAT64, 3, GCOL_PIXEL_LAB};
+const GCOL_Sample_Layout kXyz = {GCOL_SAMPLE_FLOAT64, 3, GCOL_PIXEL_XYZ};
+const GCOL_Sample_Layout kRgb = {GCOL_SAMPLE_FLOAT64, 3, GCOL_PIXEL_RGB};
+
+/** One pixel from @p model under @p src into linear sRGB. */
+void to_linear_srgb(const GCOL_Color_Info & src, GCOL_Pixel_Model model,
+    GCOL_Rendering_Intent intent, const double in[3], double out[3]) {
+  const GCOL_Color_Info dst = linear_srgb_info();
+  GCOL_Transform * x = nullptr;
+  ASSERT_EQ(gcol_transform_create_model(nullptr, &src, model, &dst,
+                GCOL_PIXEL_RGB, intent, 0, &x),
+      GCOL_OK);
+  const GCOL_Sample_Layout layout = {GCOL_SAMPLE_FLOAT64, 3, model};
+  ASSERT_EQ(gcol_transform_apply(x, &layout, in, &kRgb, out, 1), GCOL_OK);
+  gcol_transform_free(x);
+}
+
+} // namespace
+
+/* The sRGB primaries as CSS Color 4 and Lindbloom publish them in L*a*b* D50,
+ * to two decimals. */
+TEST(CieSources, PublishedLabValuesOfTheSrgbPrimaries) {
+  const double lab[4][3] = {{54.29, 80.81, 69.89}, {87.82, -79.27, 80.99},
+      {29.57, 68.30, -112.03}, {100, 0, 0}};
+  const double rgb[4][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1, 1, 1}};
+  for (int n = 0; n < 4; n++) {
+    double out[3];
+    to_linear_srgb(d50_white(), GCOL_PIXEL_LAB,
+        GCOL_INTENT_RELATIVE_COLORIMETRIC, lab[n], out);
+    for (int i = 0; i < 3; i++) {
+      EXPECT_NEAR(out[i], rgb[n][i], 3e-4) << n << " ch " << i;
+    }
+  }
+}
+
+/* Below L* = 8 the curve is its linear segment: Y = L* / (24389 / 27). */
+TEST(CieSources, DarkLabIsOnTheLinearSegment) {
+  const double in[3] = {4, 0, 0};
+  double out[3];
+  to_linear_srgb(d50_white(), GCOL_PIXEL_LAB,
+      GCOL_INTENT_RELATIVE_COLORIMETRIC, in, out);
+  for (int i = 0; i < 3; i++) {
+    EXPECT_NEAR(out[i], 4.0 * 27.0 / 24389.0, 1e-9) << i;
+  }
+}
+
+/* Relative adapts the source's white to the destination's, so its neutrals
+ * come out neutral; absolute keeps its color. */
+TEST(CieSources, RelativeAdaptsTheWhiteAndAbsoluteKeepsIt) {
+  const double in[3] = {100, 0, 0};
+  double rel[3], abs[3];
+  const GCOL_Color_Info a = white_at(0.44757, 0.40745); /* Illuminant A. */
+  to_linear_srgb(
+      a, GCOL_PIXEL_LAB, GCOL_INTENT_RELATIVE_COLORIMETRIC, in, rel);
+  to_linear_srgb(
+      a, GCOL_PIXEL_LAB, GCOL_INTENT_ABSOLUTE_COLORIMETRIC, in, abs);
+  for (int i = 0; i < 3; i++) {
+    EXPECT_NEAR(rel[i], 1.0, 1e-9) << i;
+  }
+  EXPECT_GT(abs[0], 1.3); /* Orange: more than the destination's red. */
+  EXPECT_LT(abs[2], 0.4);
+}
+
+/* An XYZ source is what a matrix description is underneath: converting the
+ * matrix outside and handing over XYZ gives the same answer. */
+TEST(CieSources, XyzMatchesTheMatrixItCameFrom) {
+  GCOL_Color_Info p3;
+  gcol_color_info_default(&p3);
+  ASSERT_TRUE(gcol_color_info_set_gamut(&p3, GCOL_PRIMARIES_DISPLAY_P3));
+  p3.transfer = GCOL_TRANSFER_LINEAR;
+  double m[9];
+  ASSERT_EQ(gcol_gamut_to_xyz(&p3.gamut, m), GCOL_OK);
+  const double in[3] = {0.7, 0.2, 0.9};
+  double xyz[3];
+  for (int i = 0; i < 3; i++) {
+    xyz[i] = m[3 * i] * in[0] + m[3 * i + 1] * in[1] + m[3 * i + 2] * in[2];
+  }
+  double want[3], got[3];
+  to_linear_srgb(
+      p3, GCOL_PIXEL_RGB, GCOL_INTENT_RELATIVE_COLORIMETRIC, in, want);
+  GCOL_Color_Info cie = white_at(p3.gamut.white.x, p3.gamut.white.y);
+  to_linear_srgb(
+      cie, GCOL_PIXEL_XYZ, GCOL_INTENT_RELATIVE_COLORIMETRIC, xyz, got);
+  for (int i = 0; i < 3; i++) {
+    EXPECT_NEAR(got[i], want[i], 1e-12) << i;
+  }
+}
+
+/* A transfer curve on a colorimetric source is not about its samples, and an
+ * alpha channel is copied. */
+TEST(CieSources, TransferIsIgnoredAndAlphaCopied) {
+  GCOL_Color_Info src = d50_white();
+  src.transfer = GCOL_TRANSFER_PQ;
+  const GCOL_Color_Info dst = linear_srgb_info();
+  GCOL_Transform * x = nullptr;
+  ASSERT_EQ(gcol_transform_create_model(nullptr, &src, GCOL_PIXEL_LAB, &dst,
+                GCOL_PIXEL_RGB, GCOL_INTENT_PERCEPTUAL,
+                GCOL_TRANSFORM_TONE_MAP, &x),
+      GCOL_OK);
+  const float in[4] = {100.f, 0.f, 0.f, 0.25f};
+  float out[4] = {0, 0, 0, 0};
+  const GCOL_Sample_Layout a = {GCOL_SAMPLE_FLOAT32, 4, GCOL_PIXEL_LAB};
+  const GCOL_Sample_Layout b = {GCOL_SAMPLE_FLOAT32, 4, GCOL_PIXEL_RGB};
+  ASSERT_EQ(gcol_transform_apply(x, &a, in, &b, out, 1), GCOL_OK);
+  EXPECT_NEAR(out[0], 1.0f, 1e-6f);
+  EXPECT_EQ(out[3], 0.25f);
+  gcol_transform_free(x);
+}
+
+/* A gray destination takes the PCS luminance. */
+TEST(CieSources, LabToGrayIsLuminance) {
+  const GCOL_Color_Info src = d50_white();
+  GCOL_Color_Info dst = d50_white();
+  dst.transfer = GCOL_TRANSFER_LINEAR;
+  GCOL_Transform * x = nullptr;
+  ASSERT_EQ(gcol_transform_create_model(nullptr, &src, GCOL_PIXEL_LAB, &dst,
+                GCOL_PIXEL_GRAY, GCOL_INTENT_RELATIVE_COLORIMETRIC, 0, &x),
+      GCOL_OK);
+  const double in[3] = {50, 40, -20};
+  double out = 0;
+  const GCOL_Sample_Layout gray = {GCOL_SAMPLE_FLOAT64, 1, GCOL_PIXEL_GRAY};
+  ASSERT_EQ(gcol_transform_apply(x, &kLab, in, &gray, &out, 1), GCOL_OK);
+  EXPECT_NEAR(out, std::pow(66.0 / 116.0, 3.0), 1e-12);
+  gcol_transform_free(x);
+}
+
+TEST(CieSources, Refusals) {
+  GCOL_Color_Info src = d50_white();
+  const GCOL_Color_Info dst = linear_srgb_info();
+  GCOL_Transform * x = nullptr;
+  auto create = [&](GCOL_Pixel_Model a, GCOL_Pixel_Model b) {
+    return gcol_transform_create_model(nullptr, &src, a, &dst, b,
+        GCOL_INTENT_RELATIVE_COLORIMETRIC, 0, &x);
+  };
+  /* Lab and XYZ are sources only. */
+  EXPECT_EQ(create(GCOL_PIXEL_RGB, GCOL_PIXEL_LAB), GCOL_ERR_INVALID);
+  EXPECT_EQ(create(GCOL_PIXEL_LAB, GCOL_PIXEL_XYZ), GCOL_ERR_INVALID);
+  src.gamut.white.y = 0;
+  EXPECT_EQ(create(GCOL_PIXEL_LAB, GCOL_PIXEL_RGB), GCOL_ERR_INVALID);
+  EXPECT_EQ(create(GCOL_PIXEL_XYZ, GCOL_PIXEL_RGB), GCOL_ERR_INVALID);
+  src = d50_white();
+  src.white_stated = false;
+  EXPECT_EQ(create(GCOL_PIXEL_LAB, GCOL_PIXEL_RGB), GCOL_ERR_INVALID);
+  src = d50_white();
+  ASSERT_EQ(create(GCOL_PIXEL_LAB, GCOL_PIXEL_RGB), GCOL_OK);
+  const double in[4] = {50, 0, 0, 0};
+  double out[4];
+  EXPECT_EQ(gcol_transform_apply(x, &kRgb, in, &kRgb, out, 1),
+      GCOL_ERR_INVALID);
+  EXPECT_EQ(gcol_transform_apply(x, &kXyz, in, &kRgb, out, 1),
+      GCOL_ERR_INVALID);
+  const GCOL_Sample_Layout bytes = {GCOL_SAMPLE_UINT8, 3, GCOL_PIXEL_LAB};
+  EXPECT_EQ(gcol_transform_apply(x, &bytes, in, &kRgb, out, 1),
+      GCOL_ERR_INVALID);
+  gcol_transform_free(x);
+  /* An RGB transform does not take a Lab layout. */
+  src = linear_srgb_info();
+  ASSERT_EQ(create(GCOL_PIXEL_RGB, GCOL_PIXEL_RGB), GCOL_OK);
+  EXPECT_EQ(gcol_transform_apply(x, &kLab, in, &kRgb, out, 1),
+      GCOL_ERR_INVALID);
+  gcol_transform_free(x);
+}
+
+/* An identity table from Lab to the Lab PCS says what no profile says. */
+TEST(CieSources, LabDataSpaceProfile) {
+  GCOL_ICC_Profile * p = parse_named("lab_mft2.icc");
+  ASSERT_NE(p, nullptr);
+  const GCOL_Color_Info dst = linear_srgb_info();
+  GCOL_Transform * x = nullptr;
+  ASSERT_EQ(gcol_transform_create_icc(nullptr, p, &dst,
+                GCOL_INTENT_SATURATION, 0, GCOL_CMYK_POLARITY_UNKNOWN, &x),
+      GCOL_OK)
+      << "A2B0 stands in for A2B2";
+  const double in[3] = {60, 20, -30};
+  double got[3], want[3];
+  ASSERT_EQ(gcol_transform_apply(x, &kLab, in, &kRgb, got, 1), GCOL_OK);
+  EXPECT_EQ(gcol_transform_apply(x, &kRgb, in, &kRgb, got + 0, 1),
+      GCOL_ERR_INVALID)
+      << "its samples are not device RGB";
+  to_linear_srgb(d50_white(), GCOL_PIXEL_LAB,
+      GCOL_INTENT_RELATIVE_COLORIMETRIC, in, want);
+  for (int i = 0; i < 3; i++) {
+    /* The tables' PCS white is ICC.1's rounded XYZ, not quite the D50
+     * chromaticity the destination is adapted to. */
+    EXPECT_NEAR(got[i], want[i], 3e-4) << i;
+  }
+  gcol_transform_free(x);
+  /* Outside the encoding is clipped to it. */
+  ASSERT_EQ(gcol_transform_create_icc(nullptr, p, &dst,
+                GCOL_INTENT_RELATIVE_COLORIMETRIC, 0,
+                GCOL_CMYK_POLARITY_UNKNOWN, &x),
+      GCOL_OK);
+  const double over[3] = {150, 0, 0}, top[3] = {100.3, 0, 0};
+  double a[3], b[3];
+  ASSERT_EQ(gcol_transform_apply(x, &kLab, over, &kRgb, a, 1), GCOL_OK);
+  ASSERT_EQ(gcol_transform_apply(x, &kLab, top, &kRgb, b, 1), GCOL_OK);
+  EXPECT_NEAR(a[1], std::pow((100.0 * 65535.0 / 65280.0 + 16.0) / 116.0, 3.0),
+      1e-4);
+  EXPECT_LT(b[1], a[1]);
+  gcol_transform_free(x);
+  EXPECT_EQ(gcol_transform_create_to_icc(nullptr, &dst, p,
+                GCOL_INTENT_RELATIVE_COLORIMETRIC, 0,
+                GCOL_CMYK_POLARITY_UNKNOWN, &x),
+      GCOL_ERR_UNSUPPORTED);
+  gcol_icc_free(p);
 }
 
 int main(int argc, char ** argv) {

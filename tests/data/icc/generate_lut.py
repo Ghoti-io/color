@@ -27,6 +27,9 @@ Profiles
   (function 0, gamma 2.2) and identity B curves; no CLUT. Exercises the
   parametric path without needing a CLUT.
 
+* ``lab_mft2.icc`` — data colour space Lab: an identity mft2 AToB0 with a Lab
+  PCS, so a profile whose *input* is L*a*b* has something to read.
+
 * ``gray_lab.icc``, ``gray_lab_g18.icc``, ``gray_lab_table.icc`` — grayTRC
   profiles with a Lab PCS, whose curve gives L* (ICC.1 F.2): a straight curve,
   a 1.8 power and a 17-point table.
@@ -410,6 +413,21 @@ def tag_mft2_rgb_lab_b2a():
     return header + tables_in + bytes(clut) + tables_out
 
 
+def tag_mft2_identity_3():
+    """lut16Type passing three channels through, grid=2."""
+    mat = b"".join(s15f16(1.0 if i % 4 == 0 else 0.0) for i in range(9))
+    header = (
+        b"mft2" + b"\0" * 4 + bytes([3, 3, 2, 0]) + mat
+        + struct.pack(">HH", 2, 2)
+    )
+    clut = bytearray()
+    for i in range(2):
+        for j in range(2):
+            for k in range(2):
+                clut += struct.pack(">3H", i * 65535, j * 65535, k * 65535)
+    return header + identity_u16(2) * 3 + bytes(clut) + identity_u16(2) * 3
+
+
 def tag_mft1_rgb_identity():
     """lut8Type: 3 in, 3 out, grid=2, sRGB→XYZ CLUT."""
     grid = 2
@@ -599,6 +617,24 @@ def main() -> None:
     )
     with open(os.path.join(OUT, "rgb_lab_mft2.icc"), "wb") as f:
         f.write(rgb_lab)
+
+    # Data colour space Lab, PCS Lab, an identity table: applying it must give
+    # what the same L*a*b* values give with no profile at all, white D50.
+    lab_input = build_profile(
+        b"Lab ",
+        [
+            (b"desc", tag_desc("Ghoti test Lab input")),
+            (b"cprt", tag_text("No copyright, use freely.")),
+            (b"wtpt", tag_xyz(D50_XYZ)),
+            (b"A2B0", tag_mft2_identity_3()),
+        ],
+        "Ghoti test Lab input",
+        profile_class=b"spac",
+        pcs=b"Lab ",
+    )
+    with open(os.path.join(OUT, "lab_mft2.icc"), "wb") as f:
+        f.write(lab_input)
+    print("wrote lab_mft2.icc (%d bytes)" % len(lab_input))
 
     rgb_mft1 = build_profile(
         b"RGB ",

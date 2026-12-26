@@ -73,6 +73,13 @@ GCOL_Result gcol_icc_lut_apply(const gcol_icc_lut_t * lut,
     const double * device, bool tetrahedral, double xyz[3]);
 
 /**
+ * L*a*b* as @p lut encodes it on [0, 1], clipped to that range: the input of
+ * a table whose data colour space is Lab.
+ */
+void gcol_icc_lut_encode_lab(
+    const gcol_icc_lut_t * lut, const double lab[3], double enc[3]);
+
+/**
  * Apply PCS XYZ through a BToA LUT to device values in [0,1].
  * @p device length is lut->output_chan.
  */

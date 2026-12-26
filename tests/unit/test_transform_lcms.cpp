@@ -19,6 +19,7 @@
 
 #include <ghoti.io/color/color.h>
 #include <ghoti.io/color/icc.h>
+#include <ghoti.io/color/math.h>
 #include <ghoti.io/color/transform.h>
 
 #include <algorithm>
@@ -345,6 +346,89 @@ TEST(TransformLcms, GrayModelsAreCheckedAgainstTheirSide) {
   EXPECT_EQ(gcol_transform_create_model(nullptr, &g, GCOL_PIXEL_CMYK, &g,
                 GCOL_PIXEL_GRAY, GCOL_INTENT_RELATIVE_COLORIMETRIC, 0, &y),
       GCOL_ERR_INVALID);
+}
+
+// sRGB as littleCMS evaluates it: the linear segment carries on below zero,
+// which GCOL_TRANSFORM_NEGATIVE_UNMIRRORED asks of this library too.
+double srgb_linear(double v) {
+  return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+}
+
+// Lab and XYZ sources, at D50 and at D65.  littleCMS converts L*a*b* and
+// adapts the white itself, so neither step is this library's own.
+TEST(TransformLcms, ColorimetricSourcesAgree) {
+  const auto v = vectors();
+  const GCOL_Color_Info dst = srgb();
+  struct Case {
+    const char * section;
+    GCOL_Pixel_Model model;
+    double wx, wy;
+  };
+  const Case cases[] = {
+      {"lab_d50_to_srgb_f", GCOL_PIXEL_LAB, 0.34570291, 0.35853860},
+      {"lab_d65_to_srgb_f", GCOL_PIXEL_LAB, 0.31272661, 0.32902313},
+      {"xyz_d50_to_srgb_f", GCOL_PIXEL_XYZ, 0.34570291, 0.35853860},
+      {"xyz_d65_to_srgb_f", GCOL_PIXEL_XYZ, 0.31272661, 0.32902313},
+  };
+  for (const Case & c : cases) {
+    SCOPED_TRACE(c.section);
+    ASSERT_TRUE(v.count(c.section));
+    GCOL_Color_Info src;
+    gcol_color_info_default(&src);
+    src.white_stated = true;
+    src.gamut.white = {c.wx, c.wy};
+    GCOL_Transform * x = nullptr;
+    ASSERT_EQ(gcol_transform_create_model(nullptr, &src, c.model, &dst,
+                  GCOL_PIXEL_RGB, GCOL_INTENT_RELATIVE_COLORIMETRIC,
+                  GCOL_TRANSFORM_NEGATIVE_UNMIRRORED, &x),
+        GCOL_OK);
+    const GCOL_Sample_Layout in = {GCOL_SAMPLE_FLOAT64, 3, c.model};
+    const GCOL_Sample_Layout out = {GCOL_SAMPLE_FLOAT64, 3, GCOL_PIXEL_RGB};
+    for (const Line & l : v.at(c.section)) {
+      double got[3];
+      ASSERT_EQ(
+          gcol_transform_apply(x, &in, l.in.data(), &out, got, 1), GCOL_OK);
+      // Linear light is compared: the sRGB curve is steep near zero, where
+      // two correct matrices differ by more than the encoded tolerance.
+      for (int i = 0; i < 3; i++) {
+        EXPECT_NEAR(srgb_linear(got[i]), srgb_linear(l.out[i]), 2e-4)
+            << l.in[0] << " " << l.in[1] << " " << l.in[2] << " ch " << i;
+      }
+    }
+    gcol_transform_free(x);
+  }
+}
+
+TEST(TransformLcms, LabDataSpaceProfileAgrees) {
+  const auto v = vectors();
+  ASSERT_TRUE(v.count("lab_profile_to_srgb_f"));
+  std::ifstream f(
+      std::string(GCOL_TEST_DATA "/icc/lab_mft2.icc"), std::ios::binary);
+  const std::vector<char> bytes(
+      (std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  GCOL_ICC_Profile * p = nullptr;
+  ASSERT_EQ(gcol_icc_parse(nullptr, nullptr, bytes.data(), bytes.size(), &p),
+      GCOL_OK);
+  const GCOL_Color_Info dst = srgb();
+  GCOL_Transform * x = nullptr;
+  ASSERT_EQ(gcol_transform_create_icc(nullptr, p, &dst,
+                GCOL_INTENT_RELATIVE_COLORIMETRIC,
+                GCOL_TRANSFORM_NEGATIVE_UNMIRRORED,
+                GCOL_CMYK_POLARITY_UNKNOWN, &x),
+      GCOL_OK);
+  const GCOL_Sample_Layout in = {GCOL_SAMPLE_FLOAT64, 3, GCOL_PIXEL_LAB};
+  const GCOL_Sample_Layout out = {GCOL_SAMPLE_FLOAT64, 3, GCOL_PIXEL_RGB};
+  for (const Line & l : v.at("lab_profile_to_srgb_f")) {
+    double got[3];
+    ASSERT_EQ(
+        gcol_transform_apply(x, &in, l.in.data(), &out, got, 1), GCOL_OK);
+    for (int i = 0; i < 3; i++) {
+      EXPECT_NEAR(srgb_linear(got[i]), srgb_linear(l.out[i]), 2e-4)
+          << l.in[0] << " " << l.in[1] << " " << l.in[2] << " ch " << i;
+    }
+  }
+  gcol_transform_free(x);
+  gcol_icc_free(p);
 }
 
 int main(int argc, char ** argv) {

@@ -22,7 +22,7 @@
     gen_transform_vectors.py
 
 Runs lcms_transform_vectors (built into the `lcms2` image) against
-tests/data/icc/gray_g22.icc and writes what it answered, with the version
+tests/data/icc/gray_g22.icc and lab_mft2.icc and writes what it answered, with the version
 that answered it. make test reads the committed file; nothing here runs on
 a plain build.
 """
@@ -46,9 +46,10 @@ def main():
         sys.stderr.write("gen_transform_vectors: %s\n" % why)
         return 1
     gray = os.path.join(ROOT, "tests", "data", "icc", "gray_g22.icc")
-    argv = oracle_env.command("lcms2", ["lcms_transform_vectors", gray])
+    lab = os.path.join(ROOT, "tests", "data", "icc", "lab_mft2.icc")
+    argv = oracle_env.command("lcms2", ["lcms_transform_vectors", gray, lab])
     done = subprocess.run(argv, capture_output=True, text=True)
-    if done.returncode != 0 or "# gray_to_srgb_f" not in done.stdout:
+    if done.returncode != 0 or "# lab_profile_to_srgb_f" not in done.stdout:
         sys.stderr.write("gen_transform_vectors: the probe failed\n%s"
                          % done.stderr)
         return 1

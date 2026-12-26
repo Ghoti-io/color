@@ -605,10 +605,17 @@ static void lab_encoded_to_xyz(
   xyz[2] = zr * 0.8249;
 }
 
-static void xyz_to_lab_encoded(
-    const gcol_icc_lut_t * lut, const double xyz[3], double enc[3]) {
+void gcol_icc_lut_encode_lab(
+    const gcol_icc_lut_t * lut, const double lab[3], double enc[3]) {
   double l_range, ab_range;
   lab_scales(lut, &l_range, &ab_range);
+  enc[0] = clamp01(lab[0] / l_range);
+  enc[1] = clamp01((lab[1] + 128.0) / ab_range);
+  enc[2] = clamp01((lab[2] + 128.0) / ab_range);
+}
+
+static void xyz_to_lab_encoded(
+    const gcol_icc_lut_t * lut, const double xyz[3], double enc[3]) {
   const double eps = 216.0 / 24389.0;
   const double kappa = 24389.0 / 27.0;
   double xr = xyz[0] / 0.9642;
@@ -620,9 +627,8 @@ static void xyz_to_lab_encoded(
   const double L = 116.0 * fy - 16.0;
   const double a = 500.0 * (fx - fy);
   const double b = 200.0 * (fy - fz);
-  enc[0] = clamp01(L / l_range);
-  enc[1] = clamp01((a + 128.0) / ab_range);
-  enc[2] = clamp01((b + 128.0) / ab_range);
+  const double lab[3] = {L, a, b};
+  gcol_icc_lut_encode_lab(lut, lab, enc);
 }
 
 /* The PCSXYZ code of 1.0 on the unit interval the samples are held in:
