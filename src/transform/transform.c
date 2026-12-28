@@ -35,8 +35,13 @@
 #include "../math/matrix_internal.h"
 #include "../transfer/transfer_internal.h"
 
+#include <float.h>
+#include <ghoti.io/math/basic.h>
 #include <math.h>
 #include <string.h>
+
+/* Not isfinite: the Windows headers' macro converts its argument to float on one path, which -Wfloat-conversion refuses. */
+#define gcol_finite(x) (gmath_fabs((double) (x)) <= DBL_MAX)
 
 enum {
   GCOL_XFORM_MATRIX = 0,
@@ -458,7 +463,7 @@ static GCOL_Result build_rgb_to_pcs(
 
 /** XYZ of a white of Y = 1 stated as a chromaticity. */
 static GCOL_Result white_xyz(GCOL_Chromaticity c, double w[3]) {
-  if (!isfinite(c.x) || !isfinite(c.y) || c.y == 0.0) {
+  if (!gcol_finite(c.x) || !gcol_finite(c.y) || c.y == 0.0) {
     return GCOL_ERR_INVALID;
   }
   w[0] = c.x / c.y;
