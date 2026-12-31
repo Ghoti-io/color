@@ -198,47 +198,52 @@ static void setup_bpc_matrix(GCOL_Transform * x, const GCOL_Color_Info * src,
   x->bpc_enabled = 1;
 }
 
+/**
+ * A profile's bkpt as the colorimetric tables' PCS states it.  The tag is a
+ * measured XYZ and that PCS is relative to the media white, which it puts at
+ * D50; so the white of either side stays D50 and the black is scaled to it.
+ */
+static void media_black(const GCOL_ICC_Profile * profile, double black[3]) {
+  if (!profile->has_bkpt) {
+    return;
+  }
+  for (int i = 0; i < 3; i++) {
+    black[i] = profile->bkpt[i];
+    if (profile->has_wtpt && profile->wtpt[i] > 0.0) {
+      black[i] *= gcol_pcs_d50_xyz[i] / profile->wtpt[i];
+    }
+  }
+}
+
+/* Absolute colorimetric takes no black-point compensation: it keeps the
+ * measured colors, and littleCMS refuses the pair too. */
 static void setup_bpc_icc_src(GCOL_Transform * x, const GCOL_ICC_Profile * src,
-    const GCOL_Color_Info * dst, uint32_t flags) {
+    const GCOL_Color_Info * dst, GCOL_Rendering_Intent intent,
+    uint32_t flags) {
   bpc_identity(x->bpc_src_black, x->bpc_src_white);
   bpc_identity(x->bpc_dst_black, x->bpc_dst_white);
   x->bpc_enabled = 0;
-  if ((flags & GCOL_TRANSFORM_BPC) == 0u) {
+  if ((flags & GCOL_TRANSFORM_BPC) == 0u ||
+      intent == GCOL_INTENT_ABSOLUTE_COLORIMETRIC) {
     return;
   }
-  if (src->has_bkpt) {
-    x->bpc_src_black[0] = src->bkpt[0];
-    x->bpc_src_black[1] = src->bkpt[1];
-    x->bpc_src_black[2] = src->bkpt[2];
-  }
-  if (src->has_wtpt) {
-    x->bpc_src_white[0] = src->wtpt[0];
-    x->bpc_src_white[1] = src->wtpt[1];
-    x->bpc_src_white[2] = src->wtpt[2];
-  }
+  media_black(src, x->bpc_src_black);
   black_from_luminance(dst, x->bpc_dst_black);
   x->bpc_enabled = 1;
 }
 
 static void setup_bpc_icc_dst(GCOL_Transform * x, const GCOL_Color_Info * src,
-    const GCOL_ICC_Profile * dst, uint32_t flags) {
+    const GCOL_ICC_Profile * dst, GCOL_Rendering_Intent intent,
+    uint32_t flags) {
   bpc_identity(x->bpc_src_black, x->bpc_src_white);
   bpc_identity(x->bpc_dst_black, x->bpc_dst_white);
   x->bpc_enabled = 0;
-  if ((flags & GCOL_TRANSFORM_BPC) == 0u) {
+  if ((flags & GCOL_TRANSFORM_BPC) == 0u ||
+      intent == GCOL_INTENT_ABSOLUTE_COLORIMETRIC) {
     return;
   }
   black_from_luminance(src, x->bpc_src_black);
-  if (dst->has_bkpt) {
-    x->bpc_dst_black[0] = dst->bkpt[0];
-    x->bpc_dst_black[1] = dst->bkpt[1];
-    x->bpc_dst_black[2] = dst->bkpt[2];
-  }
-  if (dst->has_wtpt) {
-    x->bpc_dst_white[0] = dst->wtpt[0];
-    x->bpc_dst_white[1] = dst->wtpt[1];
-    x->bpc_dst_white[2] = dst->wtpt[2];
-  }
+  media_black(dst, x->bpc_dst_black);
   x->bpc_enabled = 1;
 }
 
@@ -285,8 +290,8 @@ static void setup_tone_map(GCOL_Transform * x, const GCOL_Color_Info * src,
 }
 
 static double clamp01(double v) {
-  if (v < 0.0) {
-    return 0.0;
+  if (!(v > 0.0)) {
+    return 0.0; /* NaN too: what follows converts to an integer. */
   }
   if (v > 1.0) {
     return 1.0;
@@ -802,6 +807,13 @@ GCOL_API GCOL_Result gcol_transform_create_model(const GCOL_Allocator * alloc,
   return GCOL_OK;
 }
 
+/* The data color spaces whose samples a pixel layout can state.  YCbCr, HSV,
+ * XYZ, the n-color spaces and the rest would be read as RGB. */
+static bool data_space_ok(uint32_t space) {
+  return space == GCOL_ICC_SIG_RGB || space == GCOL_ICC_SIG_GRAY ||
+      space == GCOL_ICC_SIG_CMYK || space == GCOL_ICC_SIG_LAB;
+}
+
 GCOL_API GCOL_Result gcol_transform_create_icc(const GCOL_Allocator * alloc,
     const GCOL_ICC_Profile * src, const GCOL_Color_Info * dst,
     GCOL_Rendering_Intent intent, uint32_t flags,
@@ -814,7 +826,7 @@ GCOL_API GCOL_Result gcol_transform_create_icc(const GCOL_Allocator * alloc,
     return GCOL_ERR_INVALID;
   }
   const gcol_icc_lut_t * lut = gcol_icc_a2b_for_intent(src, intent);
-  if (!lut) {
+  if (!lut || !data_space_ok(src->data_space)) {
     return GCOL_ERR_UNSUPPORTED;
   }
   if (!dst->primaries_stated || !dst->white_stated ||
@@ -867,7 +879,7 @@ GCOL_API GCOL_Result gcol_transform_create_icc(const GCOL_Allocator * alloc,
   abs_scale_from_profile(src, intent, x->abs_scale);
   memset(x->src_to_pcs, 0, sizeof(x->src_to_pcs));
   memcpy(x->pcs_to_dst, pcs_to_dst, sizeof(x->pcs_to_dst));
-  setup_bpc_icc_src(x, src, dst, flags);
+  setup_bpc_icc_src(x, src, dst, intent, flags);
   setup_tone_map(x, NULL, dst, flags); /* device→PCS has no PQ Color_Info */
   x->absolute_ratio = 1.0;
   cr = hold_curves(alloc, dst_curves, 3u, true, x->dst_curve);
@@ -891,7 +903,8 @@ GCOL_API GCOL_Result gcol_transform_create_to_icc(const GCOL_Allocator * alloc,
     return GCOL_ERR_INVALID;
   }
   const gcol_icc_lut_t * lut = gcol_icc_b2a_for_intent(dst, intent);
-  if (!lut || dst->data_space == GCOL_ICC_SIG_LAB) {
+  if (!lut || !data_space_ok(dst->data_space) ||
+      dst->data_space == GCOL_ICC_SIG_LAB) {
     return GCOL_ERR_UNSUPPORTED;
   }
   if (!src->primaries_stated || !src->white_stated ||
@@ -937,7 +950,7 @@ GCOL_API GCOL_Result gcol_transform_create_to_icc(const GCOL_Allocator * alloc,
   abs_scale_from_profile(dst, intent, x->abs_scale);
   memcpy(x->src_to_pcs, src_to_pcs, sizeof(x->src_to_pcs));
   memset(x->pcs_to_dst, 0, sizeof(x->pcs_to_dst));
-  setup_bpc_icc_dst(x, src, dst, flags);
+  setup_bpc_icc_dst(x, src, dst, intent, flags);
   setup_tone_map(x, src, NULL, flags);
   x->absolute_ratio = 1.0;
   cr = hold_curves(alloc, src_curves, 3u, false, x->src_curve);

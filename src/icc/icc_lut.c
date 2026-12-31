@@ -48,8 +48,8 @@ static void * gcol_alloc(const GCOL_Allocator * a, size_t n, size_t sz) {
 }
 
 static double clamp01(double v) {
-  if (v < 0.0) {
-    return 0.0;
+  if (!(v > 0.0)) {
+    return 0.0; /* NaN too: what follows converts to an integer. */
   }
   if (v > 1.0) {
     return 1.0;
@@ -183,7 +183,7 @@ static GCOL_Result alloc_identity_curves(const GCOL_Allocator * alloc,
 static size_t clut_len(const uint8_t grid[4], uint8_t in_ch, uint8_t out_ch) {
   size_t n = out_ch;
   for (uint8_t i = 0; i < in_ch; i++) {
-    if (n > (SIZE_MAX / sizeof(double)) / (size_t)grid[i]) {
+    if (n > (SIZE_MAX / sizeof(uint16_t)) / (size_t)grid[i]) {
       return 0;
     }
     n *= (size_t)grid[i];
@@ -292,7 +292,7 @@ static GCOL_Result parse_mft(const GCOL_Allocator * alloc,
     gcol_icc_lut_clear(out, alloc);
     return GCOL_ERR_CORRUPT;
   }
-  out->clut = (double *)gcol_alloc(alloc, nclut, sizeof(double));
+  out->clut = (uint16_t *)gcol_alloc(alloc, nclut, sizeof(uint16_t));
   if (!out->clut) {
     gcol_icc_lut_clear(out, alloc);
     return GCOL_ERR_OOM;
@@ -300,9 +300,9 @@ static GCOL_Result parse_mft(const GCOL_Allocator * alloc,
   out->clut_count = nclut;
   for (size_t i = 0; i < nclut; i++) {
     if (is16) {
-      out->clut[i] = (double)gcol_icc_read_u16(tag + pos + i * 2u) / 65535.0;
+      out->clut[i] = gcol_icc_read_u16(tag + pos + i * 2u);
     } else {
-      out->clut[i] = (double)tag[pos + i] / 255.0;
+      out->clut[i] = (uint16_t)((uint16_t)tag[pos + i] * 257u);
     }
   }
   pos += clut_bytes;
@@ -396,18 +396,17 @@ static GCOL_Result parse_clut(const GCOL_Allocator * alloc,
   if (nclut > (tag_size - data_off) / precision) {
     return GCOL_ERR_CORRUPT;
   }
-  out->clut = (double *)gcol_alloc(alloc, nclut, sizeof(double));
+  out->clut = (uint16_t *)gcol_alloc(alloc, nclut, sizeof(uint16_t));
   if (!out->clut) {
     return GCOL_ERR_OOM;
   }
   out->clut_count = nclut;
   for (size_t i = 0; i < nclut; i++) {
     if (precision == 1u) {
-      out->clut[i] = (double)tag[data_off + i] / 255.0;
+      out->clut[i] = (uint16_t)((uint16_t)tag[data_off + i] * 257u);
     }
     else {
-      out->clut[i] =
-          (double)gcol_icc_read_u16(tag + data_off + i * 2u) / 65535.0;
+      out->clut[i] = gcol_icc_read_u16(tag + data_off + i * 2u);
     }
   }
   return GCOL_OK;
@@ -519,7 +518,9 @@ static void clut_add(const gcol_icc_lut_t * lut, const size_t idx[4],
     flat = flat * (size_t)lut->grid[i] + idx[i] + ((high >> i) & 1u);
   }
   for (uint8_t o = 0; o < lut->output_chan; o++) {
-    out[o] += weight * lut->clut[flat * (size_t)lut->output_chan + (size_t)o];
+    out[o] += weight *
+        ((double)lut->clut[flat * (size_t)lut->output_chan + (size_t)o] /
+            65535.0);
   }
 }
 

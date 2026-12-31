@@ -14,6 +14,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -966,6 +967,267 @@ TEST(CieSources, LabDataSpaceProfile) {
                 GCOL_INTENT_RELATIVE_COLORIMETRIC, 0,
                 GCOL_CMYK_POLARITY_UNKNOWN, &x),
       GCOL_ERR_UNSUPPORTED);
+  gcol_icc_free(p);
+}
+
+namespace {
+
+void put32(std::vector<unsigned char> & b, size_t at, uint32_t v) {
+  b[at] = (unsigned char)(v >> 24);
+  b[at + 1] = (unsigned char)(v >> 16);
+  b[at + 2] = (unsigned char)(v >> 8);
+  b[at + 3] = (unsigned char)v;
+}
+
+uint32_t get32(const std::vector<unsigned char> & b, size_t at) {
+  return ((uint32_t)b[at] << 24) | ((uint32_t)b[at + 1] << 16) |
+      ((uint32_t)b[at + 2] << 8) | (uint32_t)b[at + 3];
+}
+
+/** Offset of the tag @p sig's element, or 0. */
+size_t tag_at(const std::vector<unsigned char> & b, const char * sig) {
+  for (uint32_t i = 0; i < get32(b, 128); i++) {
+    const size_t e = 132 + 12 * (size_t)i;
+    if (std::memcmp(&b[e], sig, 4) == 0) {
+      return get32(b, e + 4);
+    }
+  }
+  return 0;
+}
+
+struct Tag {
+  const char * sig;
+  uint32_t offset;
+  uint32_t size;
+};
+
+/** An RGB profile over PCSXYZ holding @p tags and @p body at byte 256. */
+std::vector<unsigned char> profile_of(
+    const std::vector<Tag> & tags, const std::vector<unsigned char> & body) {
+  std::vector<unsigned char> b(256 + body.size(), 0);
+  put32(b, 0, (uint32_t)b.size());
+  put32(b, 8, 0x04400000u);
+  std::memcpy(&b[12], "prtr", 4);
+  std::memcpy(&b[16], "RGB ", 4);
+  std::memcpy(&b[20], "XYZ ", 4);
+  std::memcpy(&b[36], "acsp", 4);
+  put32(b, 128, (uint32_t)tags.size());
+  for (size_t i = 0; i < tags.size(); i++) {
+    std::memcpy(&b[132 + 12 * i], tags[i].sig, 4);
+    put32(b, 136 + 12 * i, tags[i].offset);
+    put32(b, 140 + 12 * i, tags[i].size);
+  }
+  std::copy(body.begin(), body.end(), b.begin() + 256);
+  return b;
+}
+
+/** A 3 to 3 mft1 element with @p grid points an axis. */
+std::vector<unsigned char> mft1(unsigned grid) {
+  std::vector<unsigned char> t(48 + 768 + 3 * (size_t)grid * grid * grid + 768);
+  std::memcpy(t.data(), "mft1", 4);
+  t[8] = 3;
+  t[9] = 3;
+  t[10] = (unsigned char)grid;
+  put32(t, 12, 65536u);
+  put32(t, 28, 65536u);
+  put32(t, 44, 65536u);
+  return t;
+}
+
+void * counting_calloc(void * ctx, size_t n, size_t size) {
+  *static_cast<size_t *>(ctx) += n * size;
+  return std::calloc(n, size);
+}
+
+void counting_free(void *, void * p) {
+  std::free(p);
+}
+
+const GCOL_Sample_Layout kFloat3 = {GCOL_SAMPLE_FLOAT64, 3, GCOL_PIXEL_RGB};
+const GCOL_Sample_Layout kByte3 = {GCOL_SAMPLE_UINT8, 3, GCOL_PIXEL_RGB};
+
+} // namespace
+
+TEST(IccHostile, TagsNamingOneElementShareOneTable) {
+  const std::vector<unsigned char> element = mft1(33);
+  const uint32_t n = (uint32_t)element.size();
+  const std::vector<unsigned char> bytes = profile_of(
+      {{"A2B0", 256, n}, {"A2B1", 256, n}, {"A2B2", 256, n},
+          {"B2A0", 256, n}, {"B2A1", 256, n}, {"B2A2", 256, n}},
+      element);
+  size_t taken = 0;
+  GCOL_Allocator counting = *gcol_allocator_default();
+  counting.ctx = &taken;
+  counting.calloc_fn = counting_calloc;
+  counting.free_fn = counting_free;
+  GCOL_ICC_Profile * p = nullptr;
+  ASSERT_EQ(gcol_icc_parse(
+                &counting, nullptr, bytes.data(), bytes.size(), &p),
+      GCOL_OK);
+  /* One table to each direction, of two bytes a sample, and small change. */
+  EXPECT_LT(taken, 6u * n);
+  gcol_icc_free(p);
+}
+
+TEST(IccHostile, ElementsOverlappingInPartAreCorrupt) {
+  const std::vector<unsigned char> element = mft1(2);
+  const uint32_t n = (uint32_t)element.size();
+  const std::vector<Tag> cases[] = {
+      {{"A2B1", 256, n}, {"A2B0", 260, n - 4}},
+      {{"A2B1", 256, n}, {"A2B0", 256, n - 4}},
+  };
+  for (const std::vector<Tag> & tags : cases) {
+    const std::vector<unsigned char> bytes = profile_of(tags, element);
+    GCOL_ICC_Profile * p = nullptr;
+    EXPECT_EQ(
+        gcol_icc_parse(nullptr, nullptr, bytes.data(), bytes.size(), &p),
+        GCOL_ERR_CORRUPT);
+    EXPECT_EQ(p, nullptr);
+  }
+}
+
+/* A parametric curve whose base is negative, to a fractional power. */
+TEST(IccHostile, NegativeCurveBaseIsNotNan) {
+  std::vector<unsigned char> t(400, 0);
+  std::memcpy(t.data(), "mAB ", 4);
+  t[8] = 3;
+  t[9] = 3;
+  put32(t, 12, 32);  /* B curves: three identities. */
+  put32(t, 24, 108); /* CLUT. */
+  put32(t, 28, 300); /* A curves. */
+  for (int i = 0; i < 3; i++) {
+    std::memcpy(&t[32 + 12 * i], "curv", 4);
+    t[108 + i] = 2;
+    unsigned char * a = &t[300 + 32 * i];
+    std::memcpy(a, "para", 4);
+    a[9] = 3;                        /* (aX+b)^g for X >= d, else cX. */
+    put32(t, 312 + 32 * i, 0x18000); /* g = 1.5 */
+    put32(t, 316 + 32 * i, 0xFFFF0000u); /* a = -1; b, c and d are 0. */
+  }
+  t[124] = 1; /* One byte a sample. */
+  for (int i = 0; i < 24; i++) {
+    t[128 + i] = (unsigned char)(i * 10);
+  }
+  const std::vector<unsigned char> bytes =
+      profile_of({{"A2B0", 256, (uint32_t)t.size()}}, t);
+  GCOL_ICC_Profile * p = nullptr;
+  ASSERT_EQ(gcol_icc_parse(nullptr, nullptr, bytes.data(), bytes.size(), &p),
+      GCOL_OK);
+  const GCOL_Color_Info dst = linear_srgb_info();
+  GCOL_Transform * x = nullptr;
+  ASSERT_EQ(gcol_transform_create_icc(nullptr, p, &dst,
+                GCOL_INTENT_PERCEPTUAL, 0, GCOL_CMYK_POLARITY_UNKNOWN, &x),
+      GCOL_OK);
+  const unsigned char in[3] = {128, 128, 128};
+  double out[3];
+  ASSERT_EQ(gcol_transform_apply(x, &kByte3, in, &kFloat3, out, 1), GCOL_OK);
+  for (int i = 0; i < 3; i++) {
+    EXPECT_TRUE(std::isfinite(out[i])) << i;
+  }
+  gcol_transform_free(x);
+  gcol_icc_free(p);
+}
+
+/* NaN reaches the integer conversions: the sanitizer build is what judges. */
+TEST(IccHostile, NanSamplesGiveBlackBytes) {
+  const GCOL_Color_Info info = linear_srgb_info();
+  GCOL_Transform * x = nullptr;
+  ASSERT_EQ(gcol_transform_create(nullptr, &info, &info,
+                GCOL_INTENT_RELATIVE_COLORIMETRIC, 0, &x),
+      GCOL_OK);
+  const double in[3] = {NAN, NAN, NAN};
+  unsigned char out[3] = {9, 9, 9};
+  ASSERT_EQ(gcol_transform_apply(x, &kFloat3, in, &kByte3, out, 1), GCOL_OK);
+  EXPECT_EQ(out[0] + out[1] + out[2], 0);
+  gcol_transform_free(x);
+
+  GCOL_ICC_Profile * p = parse_named("rgb_mab.icc");
+  ASSERT_NE(p, nullptr);
+  ASSERT_EQ(gcol_transform_create_icc(nullptr, p, &info,
+                GCOL_INTENT_RELATIVE_COLORIMETRIC, GCOL_TRANSFORM_TETRAHEDRAL,
+                GCOL_CMYK_POLARITY_UNKNOWN, &x),
+      GCOL_OK);
+  ASSERT_EQ(gcol_transform_apply(x, &kFloat3, in, &kByte3, out, 1), GCOL_OK);
+  gcol_transform_free(x);
+  gcol_icc_free(p);
+}
+
+TEST(IccHostile, DataSpacesNoLayoutStatesAreRefused) {
+  const GCOL_Color_Info info = linear_srgb_info();
+  for (const char * space : {"YCbr", "HSV ", "XYZ ", "3CLR", "4CLR"}) {
+    for (const char * file : {"rgb_lab_mft2.icc", "cmyk_abs.icc"}) {
+      std::vector<unsigned char> bytes = load_file(icc_path(file));
+      ASSERT_FALSE(bytes.empty());
+      /* The channel counts have to stay those of the file's tables. */
+      std::memcpy(&bytes[16], space, 4);
+      GCOL_ICC_Profile * p = nullptr;
+      ASSERT_EQ(
+          gcol_icc_parse(nullptr, nullptr, bytes.data(), bytes.size(), &p),
+          GCOL_OK)
+          << file << " " << space;
+      GCOL_Transform * x = nullptr;
+      EXPECT_EQ(gcol_transform_create_icc(nullptr, p, &info,
+                    GCOL_INTENT_RELATIVE_COLORIMETRIC, 0,
+                    GCOL_CMYK_POLARITY_INK, &x),
+          GCOL_ERR_UNSUPPORTED)
+          << file << " " << space;
+      EXPECT_EQ(gcol_transform_create_to_icc(nullptr, &info, p,
+                    GCOL_INTENT_RELATIVE_COLORIMETRIC, 0,
+                    GCOL_CMYK_POLARITY_INK, &x),
+          GCOL_ERR_UNSUPPORTED)
+          << file << " " << space;
+      gcol_icc_free(p);
+    }
+  }
+}
+
+TEST(IccLut, BpcKeepsWhiteWhenTheMediaWhiteIsNotD50) {
+  std::vector<unsigned char> bytes = load_file(icc_path("cmyk_abs.icc"));
+  ASSERT_FALSE(bytes.empty());
+  const size_t wtpt = tag_at(bytes, "wtpt");
+  ASSERT_NE(wtpt, 0u);
+  put32(bytes, wtpt + 8, (uint32_t)(0.70 * 65536));
+  put32(bytes, wtpt + 12, (uint32_t)(0.73 * 65536));
+  put32(bytes, wtpt + 16, (uint32_t)(0.60 * 65536));
+  GCOL_ICC_Profile * p = nullptr;
+  ASSERT_EQ(gcol_icc_parse(nullptr, nullptr, bytes.data(), bytes.size(), &p),
+      GCOL_OK);
+  const GCOL_Color_Info dst = linear_srgb_info();
+  const GCOL_Sample_Layout cmyk = {GCOL_SAMPLE_FLOAT64, 4, GCOL_PIXEL_CMYK};
+  const double paper[4] = {0, 0, 0, 0};
+  const GCOL_Rendering_Intent intents[] = {
+      GCOL_INTENT_RELATIVE_COLORIMETRIC, GCOL_INTENT_ABSOLUTE_COLORIMETRIC};
+  for (const GCOL_Rendering_Intent intent : intents) {
+    double out[2][3];
+    for (int bpc = 0; bpc < 2; bpc++) {
+      GCOL_Transform * x = nullptr;
+      ASSERT_EQ(gcol_transform_create_icc(nullptr, p, &dst, intent,
+                    bpc ? GCOL_TRANSFORM_BPC : 0u,
+                    GCOL_CMYK_POLARITY_REFLECTION, &x),
+          GCOL_OK);
+      ASSERT_EQ(gcol_transform_apply(x, &cmyk, paper, &kFloat3, out[bpc], 1),
+          GCOL_OK);
+      gcol_transform_free(x);
+    }
+    for (int i = 0; i < 3; i++) {
+      EXPECT_NEAR(out[1][i], out[0][i], 2e-3) << intent << " " << i;
+    }
+  }
+  gcol_icc_free(p);
+}
+
+TEST(IccParse, DescriptionIsUtf8) {
+  std::vector<unsigned char> bytes = load_file(icc_path("srgb_g22.icc"));
+  ASSERT_FALSE(bytes.empty());
+  const size_t desc = tag_at(bytes, "desc");
+  ASSERT_NE(desc, 0u);
+  bytes[desc + 12] = 0xA9; /* A Latin-1 copyright sign for the 'G'. */
+  GCOL_ICC_Profile * p = nullptr;
+  ASSERT_EQ(gcol_icc_parse(nullptr, nullptr, bytes.data(), bytes.size(), &p),
+      GCOL_OK);
+  const char * text = gcol_icc_description(p);
+  ASSERT_NE(text, nullptr);
+  EXPECT_EQ(std::string(text).substr(0, 7), "\xEF\xBF\xBDhoti");
   gcol_icc_free(p);
 }
 

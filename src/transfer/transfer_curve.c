@@ -57,8 +57,8 @@ static const double gcol_hlg_b = 0.28466892; /* 1 - 4*a */
 static const double gcol_hlg_c = 0.55991073; /* 0.5 - a*ln(4*a) */
 
 static double clamp01(double x) {
-  if (x < 0.0) {
-    return 0.0;
+  if (!(x > 0.0)) {
+    return 0.0; /* NaN too: what follows converts to an integer. */
   }
   if (x > 1.0) {
     return 1.0;

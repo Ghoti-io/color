@@ -152,7 +152,9 @@ GCOL_API double gcol_curve_encode(const GCOL_Curve * curve, double linear);
  * @brief Convert PQ-normalised (or absolute) linear light to cd/m^2.
  *
  * Uses @p info->white_luminance when set, else the transfer convention peak
- * (10000 for PQ). Relative transfers return @p linear unchanged.
+ * (10000 for PQ). Relative transfers return @p linear unchanged.  An absolute
+ * description that states no white luminance, and whose transfer implies
+ * none, is read as 1 cd/m^2 to the unit.
  */
 GCOL_API double gcol_linear_to_nits(
     const GCOL_Color_Info * info, double linear);

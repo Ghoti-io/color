@@ -83,6 +83,12 @@ values themselves and not fractions.
 A profile whose data color space is Lab takes the same L\*a\*b\* values, encoded
 as its table expects them.
 
+Black-point compensation on the table paths moves black alone: the
+colorimetric tables' PCS is relative to the media white, so `bkpt`, a measured
+XYZ, is scaled by D50 / `wtpt` and white stays D50. Absolute colorimetric
+takes none, as in littleCMS. The data color space a table transform takes is
+RGB, gray, CMYK or Lab, the ones a pixel layout can state.
+
 ## Why it is not part of the image library
 
 Because code with no raster needs colour too: font palettes, vector paints,
@@ -119,3 +125,11 @@ profile's size. NULL, and any field of 0, mean the `GCOL_LIMITS_DEFAULT_*`
 values in `core.h`. A cap that is passed is `GCOL_ERR_LIMIT`, never a shorter
 reading. LogLuv, the description and the transform take no untrusted sizes and
 no limits.
+
+The caps bound each tag, and the tag table can name the same bytes many times.
+ICC.1:2022 7.3.1 allows tags to name one element, with the same offset and
+size, and forbids elements that overlap in part. The table tags are held to
+that: those that name one element share one decoded table, and a partial
+overlap is `GCOL_ERR_CORRUPT`. What a profile decodes to is then in proportion
+to its size. CLUT samples are held as 16-bit codes, twice the bytes of an
+8-bit table.

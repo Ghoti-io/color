@@ -48,9 +48,9 @@ struct gcol_icc_lut_s {
   gcol_icc_curve_t * in_curves;  ///< length input_chan.
   gcol_icc_curve_t * m_curves;   ///< length 3; NULL for mft.
   gcol_icc_curve_t * out_curves; ///< length output_chan.
-  /** CLUT samples as unit-interval doubles, the first input varying
-   * slowest. */
-  double * clut;
+  /** CLUT samples as codes of 65535, the first input varying slowest.  An
+   * 8-bit sample v is held as 257 v, which is the same fraction. */
+  uint16_t * clut;
   size_t clut_count;
 };
 

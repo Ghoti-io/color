@@ -259,6 +259,32 @@ TEST(LogLuv, RoundTripNeutral) {
   EXPECT_NEAR(xyz_out[0] / xyz_out[1], xyz_in[0] / xyz_in[1], 0.05);
 }
 
+/* A sum near zero or an infinite sample states no usable chromaticity, and
+ * must still give a cell of the grid. */
+TEST(LogLuv, ExtremeChromaticitiesStayInTheGrid) {
+  const double cases[][3] = {{-15.0 + 1.8e-15, 1.0, 0.0},
+      {HUGE_VAL, 1.0, 1.0}, {1.0, 1.0, HUGE_VAL}, {1e300, 1.0, -1e300 / 3.0},
+      {-15.0 + 1e-9, 1.0, 0.0}, {NAN, 1.0, 1.0}};
+  for (const double (&c)[3] : cases) {
+    uint32_t code = 0;
+    ASSERT_EQ(gcol_xyz_to_logluv24(c, &code), GCOL_OK);
+    EXPECT_LT(code & 0x3fffu, 16289u) << c[0] << " " << c[2];
+    EXPECT_EQ(code >> 24, 0u) << c[0] << " " << c[2];
+  }
+}
+
+TEST(Luminance, NitsRoundTripWithNoStatedWhite) {
+  GCOL_Color_Info info;
+  gcol_color_info_default(&info);
+  info.transfer = GCOL_TRANSFER_LINEAR;
+  info.sample_scale = GCOL_SAMPLE_SCALE_ABSOLUTE;
+  EXPECT_EQ(gcol_linear_to_nits(&info, 0.5), 0.5);
+  EXPECT_EQ(gcol_nits_to_linear(&info, gcol_linear_to_nits(&info, 0.5)), 0.5);
+  info.white_luminance = 200.0;
+  EXPECT_EQ(gcol_linear_to_nits(&info, 0.5), 100.0);
+  EXPECT_EQ(gcol_nits_to_linear(&info, 100.0), 0.5);
+}
+
 TEST(LogLuv, HasSomewhereToGo) {
   /* Encode a scene luminance, decode to XYZ, then transform into sRGB linear
    * via a description that states absolute scene-referred light. */

@@ -125,7 +125,9 @@ typedef struct GCOL_Transform GCOL_Transform;
 /**
  * Black-point compensation. Opt-in: there is no defensible default.
  * Matrix path uses @c black_luminance / @c white_luminance; LUT path uses
- * ICC `bkpt` when present (else no-op).
+ * ICC `bkpt` when present (else no-op), scaled by D50 / `wtpt` into the
+ * tables' media-relative PCS.  The LUT path ignores this flag under absolute
+ * colorimetric.
  */
 #define GCOL_TRANSFORM_BPC 2u
 
@@ -231,7 +233,9 @@ GCOL_API GCOL_Result gcol_transform_create_model(const GCOL_Allocator * alloc,
  * answers the intent is ::GCOL_ERR_UNSUPPORTED.
  *
  * A profile whose data colour space is Lab is applied to a ::GCOL_PIXEL_LAB
- * layout; a value outside the encoding's range is clipped to it.
+ * layout; a value outside the encoding's range is clipped to it.  The data
+ * colour space is RGB, gray, CMYK or Lab; any other is
+ * ::GCOL_ERR_UNSUPPORTED, here and in ::gcol_transform_create_to_icc.
  *
  * @p src is borrowed, not copied: the transform reads its tables on every
  * ::gcol_transform_apply. Keep the profile until the transform is freed. @p dst

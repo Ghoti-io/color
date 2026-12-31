@@ -236,11 +236,23 @@ static GCOL_Result read_desc_tag(const GCOL_Allocator * alloc,
   if (p[12 + ascii_len - 1u] != 0) {
     return GCOL_ERR_CORRUPT;
   }
-  char * copy = (char *)gcol_alloc(alloc, ascii_len, 1);
+  /* The form is 7-bit ASCII and the answer is UTF-8: a byte outside it, of
+   * whatever code page, becomes U+FFFD (three bytes). */
+  char * copy = (char *)gcol_alloc(alloc, (size_t)ascii_len * 3u, 1);
   if (!copy) {
     return GCOL_ERR_OOM;
   }
-  memcpy(copy, p + 12, ascii_len);
+  size_t n = 0;
+  for (uint32_t i = 0; i < ascii_len && p[12 + i] != 0; i++) {
+    if (p[12 + i] < 0x80u) {
+      copy[n++] = (char)p[12 + i];
+    }
+    else {
+      memcpy(copy + n, "\xEF\xBF\xBD", 3);
+      n += 3;
+    }
+  }
+  copy[n] = '\0';
   *out = copy;
   return GCOL_OK;
 }
@@ -338,20 +350,46 @@ static GCOL_Result compute_profile_id(const GCOL_Allocator * alloc,
   return GCOL_OK;
 }
 
+/** The table tags read so far, so that tags naming one element share it. */
+typedef struct {
+  uint32_t offset[6];
+  uint32_t size[6];
+  gcol_icc_lut_t * lut[6];
+  unsigned count;
+} gcol_lut_seen_t;
+
 /**
  * Parse one AToB/BToA tag into @p out_slot.
  * Missing tag leaves *out_slot NULL and returns GCOL_OK.
+ *
+ * ICC.1 7.3.1 lets tags name one element, with the same offset and size, and
+ * forbids elements that overlap in part.  Both are held to here, which keeps
+ * what is decoded in proportion to the profile's bytes.
  * @p pcs_to_device selects B2A channel rules (PCS in, device out).
  */
 static GCOL_Result load_a2b_tag(const GCOL_Allocator * alloc,
     const GCOL_Limits * lim, const unsigned char * p, size_t size,
     uint32_t tag_count, uint32_t data_space, bool pcs_lab, uint32_t sig,
-    bool pcs_to_device, gcol_icc_lut_t ** out_slot) {
+    bool pcs_to_device, gcol_lut_seen_t * seen,
+    gcol_icc_lut_t ** out_slot) {
   *out_slot = NULL;
   uint32_t off = 0, tsz = 0;
   const GCOL_Result found = find_tag(p, size, tag_count, sig, &off, &tsz);
   if (found != GCOL_OK) {
     return found == GCOL_ERR_UNSUPPORTED ? GCOL_OK : found;
+  }
+  for (unsigned i = 0; i < seen->count; i++) {
+    if (seen->offset[i] == off && seen->size[i] == tsz) {
+      /* An AToB and a BToA read an element differently. */
+      if (seen->lut[i]->pcs_to_device == pcs_to_device) {
+        *out_slot = seen->lut[i];
+        return GCOL_OK;
+      }
+    }
+    else if ((size_t)off < (size_t)seen->offset[i] + seen->size[i] &&
+        (size_t)seen->offset[i] < (size_t)off + tsz) {
+      return GCOL_ERR_CORRUPT;
+    }
   }
   gcol_icc_lut_t * lut =
       (gcol_icc_lut_t *)gcol_alloc(alloc, 1, sizeof(gcol_icc_lut_t));
@@ -397,6 +435,10 @@ static GCOL_Result load_a2b_tag(const GCOL_Allocator * alloc,
       return GCOL_ERR_CORRUPT;
     }
   }
+  seen->offset[seen->count] = off;
+  seen->size[seen->count] = tsz;
+  seen->lut[seen->count] = lut;
+  seen->count++;
   *out_slot = lut;
   return GCOL_OK;
 }
@@ -641,21 +683,25 @@ GCOL_API GCOL_Result gcol_icc_parse(const GCOL_Allocator * alloc,
   }
 
   /* Load A2B1/A2B0/A2B2 independently so intent can select without inventing. */
+  gcol_lut_seen_t seen = {{0}, {0}, {NULL}, 0u};
   {
     GCOL_Result lr = load_a2b_tag(alloc, &lim, p, size, tag_count,
-        prof->data_space, pcs_lab, GCOL_ICC_SIG_A2B1, false, &prof->a2b);
+        prof->data_space, pcs_lab, GCOL_ICC_SIG_A2B1, false, &seen,
+        &prof->a2b);
     if (lr != GCOL_OK) {
       gcol_icc_free(prof);
       return lr;
     }
     lr = load_a2b_tag(alloc, &lim, p, size, tag_count, prof->data_space,
-        pcs_lab, GCOL_ICC_SIG_A2B0, false, &prof->a2b0);
+        pcs_lab, GCOL_ICC_SIG_A2B0, false, &seen,
+        &prof->a2b0);
     if (lr != GCOL_OK) {
       gcol_icc_free(prof);
       return lr;
     }
     lr = load_a2b_tag(alloc, &lim, p, size, tag_count, prof->data_space,
-        pcs_lab, GCOL_ICC_SIG_A2B2, false, &prof->a2b2);
+        pcs_lab, GCOL_ICC_SIG_A2B2, false, &seen,
+        &prof->a2b2);
     if (lr != GCOL_OK) {
       gcol_icc_free(prof);
       return lr;
@@ -663,19 +709,22 @@ GCOL_API GCOL_Result gcol_icc_parse(const GCOL_Allocator * alloc,
   }
   {
     GCOL_Result lr = load_a2b_tag(alloc, &lim, p, size, tag_count,
-        prof->data_space, pcs_lab, GCOL_ICC_SIG_B2A1, true, &prof->b2a);
+        prof->data_space, pcs_lab, GCOL_ICC_SIG_B2A1, true, &seen,
+        &prof->b2a);
     if (lr != GCOL_OK) {
       gcol_icc_free(prof);
       return lr;
     }
     lr = load_a2b_tag(alloc, &lim, p, size, tag_count, prof->data_space,
-        pcs_lab, GCOL_ICC_SIG_B2A0, true, &prof->b2a0);
+        pcs_lab, GCOL_ICC_SIG_B2A0, true, &seen,
+        &prof->b2a0);
     if (lr != GCOL_OK) {
       gcol_icc_free(prof);
       return lr;
     }
     lr = load_a2b_tag(alloc, &lim, p, size, tag_count, prof->data_space,
-        pcs_lab, GCOL_ICC_SIG_B2A2, true, &prof->b2a2);
+        pcs_lab, GCOL_ICC_SIG_B2A2, true, &seen,
+        &prof->b2a2);
     if (lr != GCOL_OK) {
       gcol_icc_free(prof);
       return lr;
@@ -806,35 +855,18 @@ GCOL_API void gcol_icc_free(GCOL_ICC_Profile * profile) {
   gcol_icc_curve_clear(&profile->trc_g, a);
   gcol_icc_curve_clear(&profile->trc_b, a);
   gcol_icc_curve_clear(&profile->trc_k, a);
-  if (profile->a2b) {
-    gcol_icc_lut_clear(profile->a2b, a);
-    a->free_fn(a->ctx, profile->a2b);
-    profile->a2b = NULL;
-  }
-  if (profile->a2b0) {
-    gcol_icc_lut_clear(profile->a2b0, a);
-    a->free_fn(a->ctx, profile->a2b0);
-    profile->a2b0 = NULL;
-  }
-  if (profile->a2b2) {
-    gcol_icc_lut_clear(profile->a2b2, a);
-    a->free_fn(a->ctx, profile->a2b2);
-    profile->a2b2 = NULL;
-  }
-  if (profile->b2a) {
-    gcol_icc_lut_clear(profile->b2a, a);
-    a->free_fn(a->ctx, profile->b2a);
-    profile->b2a = NULL;
-  }
-  if (profile->b2a0) {
-    gcol_icc_lut_clear(profile->b2a0, a);
-    a->free_fn(a->ctx, profile->b2a0);
-    profile->b2a0 = NULL;
-  }
-  if (profile->b2a2) {
-    gcol_icc_lut_clear(profile->b2a2, a);
-    a->free_fn(a->ctx, profile->b2a2);
-    profile->b2a2 = NULL;
+  /* Tags that name one element share one table: free each once. */
+  gcol_icc_lut_t * const luts[6] = {profile->a2b, profile->a2b0,
+      profile->a2b2, profile->b2a, profile->b2a0, profile->b2a2};
+  for (int i = 0; i < 6; i++) {
+    bool freed = false;
+    for (int j = 0; j < i; j++) {
+      freed = freed || luts[j] == luts[i];
+    }
+    if (luts[i] && !freed) {
+      gcol_icc_lut_clear(luts[i], a);
+      a->free_fn(a->ctx, luts[i]);
+    }
   }
   if (profile->description) {
     a->free_fn(a->ctx, profile->description);

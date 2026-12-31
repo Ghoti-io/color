@@ -33,6 +33,7 @@
 #include <ghoti.io/color/math.h>
 
 #include <ghoti.io/math/basic.h>
+#include <float.h>
 #include <ghoti.io/math/elementary.h>
 #include <math.h>
 #include <stdbool.h>
@@ -47,15 +48,15 @@ GCOL_API double gcol_linear_to_nits(
       info->transfer != GCOL_TRANSFER_PQ) {
     return linear;
   }
+  if (info->transfer == GCOL_TRANSFER_PQ) {
+    /* decode yields fraction of 10000 nits. */
+    return linear * 10000.0;
+  }
   double peak = info->white_luminance;
   if (!(peak > 0.0)) {
     double conv = 0.0;
     (void)gcol_transfer_conventions(info->transfer, NULL, NULL, &conv);
-    peak = conv > 0.0 ? conv : 10000.0;
-  }
-  if (info->transfer == GCOL_TRANSFER_PQ) {
-    /* decode yields fraction of 10000 nits. */
-    return linear * 10000.0;
+    peak = conv > 0.0 ? conv : 1.0;
   }
   return linear * peak;
 }
@@ -123,15 +124,19 @@ static void uv_to_xyz(double Y, double up, double vp, double xyz[3]) {
   xyz[2] = (1.0 - x - y) / y * Y;
 }
 
+/* Not isfinite: the Windows headers' macro converts its argument to float on
+ * one path, which -Wfloat-conversion refuses. */
+#define gcol_finite(x) (gmath_fabs((double) (x)) <= DBL_MAX)
+
 // u'v' of XYZ, or false where the chromaticity is undefined.
 static bool xyz_to_uv(const double xyz[3], double * up, double * vp) {
   const double s = xyz[0] + 15.0 * xyz[1] + 3.0 * xyz[2];
-  if (!(s > 0.0)) {
+  if (!(s > 0.0) || !gcol_finite(s)) {
     return false;
   }
   *up = 4.0 * xyz[0] / s;
   *vp = 9.0 * xyz[1] / s;
-  return true;
+  return gcol_finite(*up) && gcol_finite(*vp);
 }
 
 GCOL_API double gcol_logl16_to_y(uint16_t encoded) {
@@ -257,6 +262,15 @@ GCOL_API GCOL_Result gcol_xyz_to_logluv24(const double xyz[3], uint32_t * out) {
   if (index < 0) {
     // Outside the grid: the first cell on the way to white, which is inside
     // it.  Bisection keeps t_out outside and t_in inside.
+    // A sum near zero puts u'v' so far out that no step of the bisection
+    // lands inside, so bring it closer along the same line first.  A length
+    // of 1 is still outside the grid.
+    const double du = up - LOGLUV_U_NEUTRAL, dv = vp - LOGLUV_V_NEUTRAL;
+    const double far = gmath_fmax(gmath_fabs(du), gmath_fabs(dv));
+    if (far > 1.0) {
+      up = LOGLUV_U_NEUTRAL + du / far;
+      vp = LOGLUV_V_NEUTRAL + dv / far;
+    }
     double t_out = 0.0, t_in = 1.0;
     for (int i = 0; i < 48; i++) {
       const double t = 0.5 * (t_out + t_in);

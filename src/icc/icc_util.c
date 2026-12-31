@@ -86,13 +86,22 @@ void gcol_icc_curve_clear(gcol_icc_curve_t * c, const GCOL_Allocator * alloc) {
 }
 
 static double clamp01(double v) {
-  if (v < 0.0) {
-    return 0.0;
+  if (!(v > 0.0)) {
+    return 0.0; /* NaN too: what follows converts to an integer. */
   }
   if (v > 1.0) {
     return 1.0;
   }
   return v;
+}
+
+/* pow() of a negative base with a fractional exponent is NaN, and a file's
+ * parameters can put one there.  Such a base reads as 0. */
+static double power(double base, double g) {
+  if (base < 0.0 && g != gmath_floor(g)) {
+    base = 0.0;
+  }
+  return gmath_pow(base, g);
 }
 
 GCOL_Result gcol_icc_curve_decode(
@@ -137,16 +146,16 @@ GCOL_Result gcol_icc_curve_decode(
       Y = gmath_pow(X, p[0]);
       break;
     case 1:
-      Y = (X >= -p[2] / p[1]) ? gmath_pow(p[1] * X + p[2], p[0]) : 0.0;
+      Y = (X >= -p[2] / p[1]) ? power(p[1] * X + p[2], p[0]) : 0.0;
       break;
     case 2:
-      Y = (X >= -p[2] / p[1]) ? gmath_pow(p[1] * X + p[2], p[0]) + p[3] : p[3];
+      Y = (X >= -p[2] / p[1]) ? power(p[1] * X + p[2], p[0]) + p[3] : p[3];
       break;
     case 3:
-      Y = (X >= p[4]) ? gmath_pow(p[1] * X + p[2], p[0]) : p[3] * X;
+      Y = (X >= p[4]) ? power(p[1] * X + p[2], p[0]) : p[3] * X;
       break;
     case 4:
-      Y = (X >= p[4]) ? gmath_pow(p[1] * X + p[2], p[0]) + p[5]
+      Y = (X >= p[4]) ? power(p[1] * X + p[2], p[0]) + p[5]
                       : p[3] * X + p[6];
       break;
     default:
