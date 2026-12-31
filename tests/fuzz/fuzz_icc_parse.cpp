@@ -11,6 +11,7 @@
  * Copyright 2026 by Corey Pennycuff
  */
 
+#include <math.h>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -24,7 +25,9 @@ static void apply_tables(const GCOL_ICC_Profile * profile) {
   gcol_color_info_default(&srgb);
   (void)gcol_color_info_set_gamut(&srgb, GCOL_PRIMARIES_SRGB);
   srgb.transfer = GCOL_TRANSFER_SRGB;
-  static const double in[4] = {0.0, 1.0, 0.37, 0.81};
+  /* Samples in range, and samples no caller should send. */
+  static const double in[2][4] = {
+      {0.0, 1.0, 0.37, 0.81}, {NAN, HUGE_VAL, -HUGE_VAL, -1.5}};
   double out[4];
   for (int intent = 0; intent < GCOL_INTENT_COUNT; intent++) {
     for (int to = 0; to < 2; to++) {
@@ -44,8 +47,16 @@ static void apply_tables(const GCOL_ICC_Profile * profile) {
           GCOL_Sample_Layout other = {
               GCOL_SAMPLE_FLOAT64, channels, (GCOL_Pixel_Model)model};
           GCOL_Sample_Layout rgb = {GCOL_SAMPLE_FLOAT64, 3, GCOL_PIXEL_RGB};
-          (void)gcol_transform_apply(
-              x, to ? &rgb : &other, in, to ? &other : &rgb, out, 1);
+          for (const double * pixel : in) {
+            (void)gcol_transform_apply(
+                x, to ? &rgb : &other, pixel, to ? &other : &rgb, out, 1);
+          }
+          /* And to bytes, which is where a NaN is converted. */
+          GCOL_Sample_Layout from = to ? rgb : other;
+          GCOL_Sample_Layout bytes = to ? other : rgb;
+          bytes.type = GCOL_SAMPLE_UINT8;
+          unsigned char code[4];
+          (void)gcol_transform_apply(x, &from, in[1], &bytes, code, 1);
         }
       }
       gcol_transform_free(x);
